@@ -692,9 +692,11 @@ std::optional<int> prepareReplacementBackup(const Tier1Projection& projection, c
       configHome() + "/gtk-3.0/settings.ini",
       configHome() + "/gtk-4.0/settings.ini",
       configHome() + "/kdeglobals",
-      labwcDirectory() + "/rc.xml",
-      labwcDirectory() + "/themerc-override",
   };
+  if (!labwcUsesPackagedConfig()) {
+    paths.append(labwcDirectory() + "/rc.xml");
+    paths.append(labwcDirectory() + "/themerc-override");
+  }
   const auto generated = labwcExpected(input.appearance);
   for (auto it = generated.begin(); it != generated.end(); ++it) {
     if (it.key().startsWith("labwc/file/")) {

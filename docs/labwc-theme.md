@@ -2,8 +2,8 @@
 
 The adapter owns the Accent window-decoration theme and its specialized control
 artwork. Qt supplies the semantic colors and resolved UI fonts; this component
-does not maintain a second palette. The Settings page is deferred. Shell's existing
-adapter invocation synchronizes the theme once the user has selected it.
+does not maintain a second palette. The Settings page is deferred. The managed HoloNight (labwc) session enables the theme when it uses its
+packaged config. Personal and standalone configurations select it in XML.
 
 ## Install and enable
 
@@ -140,9 +140,13 @@ needs no additional arguments. Native rc.xml, menu and theme changes remain visi
 on `labwc --reconfigure`, including atomic replacements. Changing the selected
 entrypoint requires a new login. Existing ownership of another directory produces
 normal conflict guidance; revert against the original directory before switching.
-An installed read-only fallback is not a writable personal configuration: create
-`~/.config/labwc/rc.xml` and log in again to synchronize title fonts. HoloNight theme
-selection remains opt-in.
+With the packaged configuration, the managed session selects HoloNight and
+generates colors and button artwork before starting labwc. The adapter uses
+the launcher-provided `HOLONIGHT_LABWC_PACKAGED_CONFIG_DIR` to recognize the
+packaged configuration. Fonts use the packaged defaults, and Reapply does not
+write a packaged `themerc-override`. Create `~/.config/labwc/rc.xml` with
+`<theme><name>HoloNight</name></theme>` and log in again to enable font
+synchronization. Copy the packaged config first if you want its bindings.
 
 Snapping region and edge overlays use the semantic `subtle_selection` background
 (including its alpha) and `accent` border. Classic and thumbnail switchers use the same

@@ -22,6 +22,14 @@ QString labwcDirectory() {
   }
   return configHome() + "/labwc";
 }
+bool labwcUsesPackagedConfig() {
+  const auto packaged = qEnvironmentVariable("HOLONIGHT_LABWC_PACKAGED_CONFIG_DIR");
+  if (packaged.isEmpty()) {
+    return false;
+  }
+  const auto directory = QFileInfo(labwcDirectory()).canonicalFilePath();
+  return !directory.isEmpty() && directory == QFileInfo(packaged).canonicalFilePath();
+}
 QString labwcThemeDirectory() {
   return qEnvironmentVariable("XDG_DATA_HOME", QDir::homePath() + "/.local/share") + "/themes/HoloNight/labwc";
 }
@@ -253,6 +261,12 @@ QMap<QString, QString> labwcExpected(const Holonight::ResolvedAppearance& resolv
   for (auto it = files.begin(); it != files.end(); ++it) {
     expected["labwc/file/" + it.key()] = QString::fromUtf8(it.value());
   }
+  if (filesOut != nullptr) {
+    *filesOut = std::move(files);
+  }
+  if (labwcUsesPackagedConfig()) {
+    return expected;
+  }
   for (const QString& place : {
            QStringLiteral("ActiveWindow"),
            QStringLiteral("InactiveWindow"),
@@ -261,9 +275,6 @@ QMap<QString, QString> labwcExpected(const Holonight::ResolvedAppearance& resolv
        }) {
     expected["labwc/font/" + place + "/name"] = resolved.ui_font;
     expected["labwc/font/" + place + "/size"] = QString::number(qRound(resolved.ui_font_size * 96.0 / 72.0));
-  }
-  if (filesOut != nullptr) {
-    *filesOut = std::move(files);
   }
   return expected;
 }
@@ -523,7 +534,8 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
   }
   QMap<QString, QByteArray> files;
   auto expected = labwcExpected(appearance, &files);
-  if (!replacementPolicy().replace) {
+  const bool packaged = labwcUsesPackagedConfig();
+  if (packaged || !replacementPolicy().replace) {
     labwcOverrides(files, outputs);
   }
   const QString directory = labwcThemeDirectory();
@@ -562,7 +574,7 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
   QJsonObject before;
   QJsonObject intended;
   bool changed = recordLabwcChanges(expected, directory, configPath, entries, undo, before, intended);
-  if (!recordLabwcOverride(assetsOwned, files, entries, outputs, undo, before, intended, changed)) {
+  if (!packaged && !recordLabwcOverride(assetsOwned, files, entries, outputs, undo, before, intended, changed)) {
     return false;
   }
   if (changed) {

@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as temporary:
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'),
                XDG_DATA_HOME=str(root / 'data'), XDG_STATE_HOME=str(root / 'state'),
                XDG_CONFIG_DIRS=str(root / 'system'), GSETTINGS_BACKEND='keyfile', LABWC_PID='', HOLONIGHT_LABWC_CONFIG_DIR=str(root / 'custom'))
-    for key in ('HOLONIGHT_SESSION_READY', 'HOLONIGHT_SESSION_MODE', 'HOLONIGHT_SESSION_RUN_DIR'):
+    for key in ('HOLONIGHT_SESSION_READY', 'HOLONIGHT_SESSION_MODE', 'HOLONIGHT_SESSION_RUN_DIR', 'HOLONIGHT_LABWC_PACKAGED_CONFIG_DIR'):
         env.pop(key, None)
     tools = root / 'bin'
     tools.mkdir()
@@ -54,6 +54,46 @@ esac
         assert value['protocol_version'] == 1
         assert all(x['status'] in {'applied', 'unchanged', 'restored', 'unavailable', 'delegated', 'application-owned', 'conflict', 'error'} and x['apply_mode'] in {'live', 'relaunch', 'delegated', 'session-restart'} for x in value['outputs'])
         return {x['name']: x for x in value['outputs']}
+
+    packaged = root / 'packaged'
+    packaged.mkdir()
+    packaged_rc = packaged / 'rc.xml'
+    packaged_rc.write_text('<labwc_config><theme><name>HoloNight</name></theme></labwc_config>')
+    packaged_rc.chmod(0o444)
+    packaged.chmod(0o555)
+    packaged_env = dict(env, HOLONIGHT_LABWC_CONFIG_DIR=str(packaged),
+                        HOLONIGHT_LABWC_PACKAGED_CONFIG_DIR=str(packaged),
+                        XDG_DATA_HOME=str(root / 'packaged-data'), XDG_STATE_HOME=str(root / 'packaged-state'))
+    packaged_theme = root / 'packaged-data/themes/HoloNight/labwc'
+    packaged_bytes = packaged_rc.read_bytes()
+    try:
+        assert run(environment=packaged_env)['labwc/theme']['status'] == 'applied'
+        dark = (packaged_theme / 'themerc').read_bytes()
+        dark_button = (packaged_theme / 'close-active.svg').read_bytes()
+        assert len(list(packaged_theme.glob('*.svg'))) == 36
+        assert run(environment=packaged_env)['labwc/theme']['status'] == 'unchanged'
+        appearance.write_text(fixture.replace('holonight-dark', 'holonight-light').replace('accent = "blue"', 'accent = "violet"'))
+        assert run(extra=('--policy', 'replace'), environment=packaged_env)['labwc/theme']['status'] == 'applied'
+        assert (packaged_theme / 'themerc').read_bytes() != dark
+        assert (packaged_theme / 'close-active.svg').read_bytes() != dark_button
+        assert all(not name.startswith('labwc/font/') for name in run('status', environment=packaged_env))
+        assert packaged_rc.read_bytes() == packaged_bytes
+        assert sorted(p.name for p in packaged.iterdir()) == ['rc.xml']
+        assert not (root / 'config/labwc/rc.xml').exists()
+        run('revert', environment=packaged_env)
+        assert not (packaged_theme / 'themerc').exists()
+        run(environment=packaged_env)
+        personal_env = dict(packaged_env, HOLONIGHT_LABWC_CONFIG_DIR=str(config))
+        rc.write_text(original.replace('<name>HoloNight</name>', '<name>Other</name>', 1))
+        assert run(environment=personal_env)['labwc/selection']['status'] == 'delegated'
+        rc.write_text(original)
+        run(environment=packaged_env, extra=('--labwc-config', str(config)))
+        assert ET.fromstring(rc.read_text()).find('./theme/font[@place="ActiveWindow"]/size').text == '16'
+        run('revert', environment=personal_env)
+    finally:
+        packaged.chmod(0o755)
+    rc.write_text(original)
+    appearance.write_text(fixture)
 
     menu = config / 'menu.xml'
     menu.write_text('<openbox_menu/>')

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Andrii L <lebeden@gmail.com>
-"""Optional labwc 0.20.2 headless visual smoke test; requires GTK3 GI, grim, wlr-randr."""
+"""Optional labwc 0.20.x headless visual smoke test; requires GTK3 GI, grim, wlr-randr."""
 import json
 import os
 from pathlib import Path
@@ -77,7 +77,7 @@ class Pointer:
 adapter = str(Path(sys.argv[1]).resolve())
 output = Path(sys.argv[2]).resolve()
 output.mkdir(parents=True, exist_ok=True)
-assert '0.20.2' in subprocess.check_output(['labwc', '--version'], text=True)
+assert '0.20.' in subprocess.check_output(['labwc', '--version'], text=True)
 with tempfile.TemporaryDirectory(prefix='holonight-labwc-smoke-') as temporary:
     root = Path(temporary)
     runtime = root / 'runtime'
@@ -85,13 +85,13 @@ with tempfile.TemporaryDirectory(prefix='holonight-labwc-smoke-') as temporary:
     config = root / 'config/labwc'
     config.mkdir(parents=True)
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root/'config'), XDG_DATA_HOME=str(root/'data'), XDG_STATE_HOME=str(root/'state'), XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_DIRS=str(root/'system'), WLR_BACKENDS='headless', WLR_RENDERER='pixman', WLR_SCENE_DISABLE_DIRECT_SCANOUT='1', WLR_HEADLESS_OUTPUTS='1', LABWC_UPDATE_ACTIVATION_ENV='0', GSETTINGS_BACKEND='keyfile', GDK_BACKEND='wayland')
-    for key in ['WAYLAND_DISPLAY', 'DISPLAY', 'LABWC_PID', 'DBUS_SESSION_BUS_ADDRESS', 'HOLONIGHT_LABWC_CONFIG_DIR']:
+    for key in ['WAYLAND_DISPLAY', 'DISPLAY', 'LABWC_PID', 'DBUS_SESSION_BUS_ADDRESS', 'HOLONIGHT_LABWC_CONFIG_DIR', 'HOLONIGHT_SESSION_READY', 'HOLONIGHT_SESSION_MODE', 'HOLONIGHT_SESSION_RUN_DIR']:
         env.pop(key, None)
     fixture = Path(__file__).with_name('adapter_cli_tests.sh').read_text().split("<<'EOF'\n", 1)[1].split('\nEOF', 1)[0]
     appearance = root / 'appearance.toml'
     appearance.write_text(fixture)
     # Extra controls intentionally included to test all toggle states.
-    (config / 'rc.xml').write_text('''<labwc_config><theme><name>HoloNight</name><titlebar><layout>menu,shade,desk:iconify,max,close</layout></titlebar><dropShadows>yes</dropShadows><cornerRadius>8</cornerRadius><maximizedDecoration>titlebar</maximizedDecoration></theme><desktops><names><name>Main</name><name>A very long workspace name to inspect truncation and submenu width near screen edges</name><name>Review</name></names></desktops><windowRules><windowRule title="Inactive*"><action name="MoveTo" x="80" y="100"/></windowRule><windowRule title="Active*"><action name="MoveTo" x="350" y="250"/></windowRule></windowRules></labwc_config>''')
+    (config / 'rc.xml').write_text('''<labwc_config><theme><name>HoloNight</name><titlebar><layout>menu,desk:iconify,max,close</layout></titlebar><dropShadows>yes</dropShadows><cornerRadius>8</cornerRadius><maximizedDecoration>titlebar</maximizedDecoration></theme><desktops><names><name>Main</name><name>A very long workspace name to inspect truncation and submenu width near screen edges</name><name>Review</name></names></desktops><windowRules><windowRule title="Inactive*"><action name="MoveTo" x="80" y="100"/></windowRule><windowRule title="Active*"><action name="MoveTo" x="350" y="250"/></windowRule></windowRules></labwc_config>''')
     (config / 'themerc-override').write_text('window.*.title.bg.color: #ff0000\nwindow.active.title.bg.color: #00ff00\nmenu.overlap.x: 17\n')
     subprocess.run([adapter, 'apply', '--policy', 'replace', '--appearance', str(appearance), '--json'], env=env, check=True, capture_output=True)
     with (output/'labwc.log').open('w') as log:
@@ -113,6 +113,22 @@ with tempfile.TemporaryDirectory(prefix='holonight-labwc-smoke-') as temporary:
             def capture(name):
                 time.sleep(.3)
                 subprocess.run(['grim', str(output/(name+'.png'))], env=env, check=True)
+            # Exercise managed reload without contacting the host service manager.
+            systemctl = root / 'systemctl'
+            systemctl.write_text(f"""#!/bin/sh
+case "$2" in
+  show) echo ActiveState=active; echo MainPID={compositor.pid} ;;
+  reload) kill -HUP {compositor.pid} ;;
+  *) exit 1 ;;
+esac
+""")
+            systemctl.chmod(0o755)
+            env['PATH'] = str(root) + os.pathsep + env['PATH']
+            result = subprocess.check_output([
+                adapter, 'labwc-titlebar-set', '--expected-path', str(config / 'rc.xml'),
+                '--expected-layout', 'menu,desk:iconify,max,close',
+                '--layout', 'menu,shade,desk:iconify,max,close', '--json'], env=env)
+            assert json.loads(result)['result'] == 'success', result
             capture('dark-1x')
             from PIL import Image
             def title_color():
@@ -135,9 +151,18 @@ with tempfile.TemporaryDirectory(prefix='holonight-labwc-smoke-') as temporary:
             pointer.click()
             capture('restored-1x')
             pointer.move(408, 268, 1920, 1080)
-            pointer.click()
-            capture('shade-1x')
-            pointer.click()
+            def check_shade(prefix):
+                pointer.move(408, 268, 1920, 1080)
+                capture(prefix + 'unshaded')
+                pointer.click()
+                capture(prefix + 'shade-1x')
+                before = Image.open(output / (prefix + 'unshaded.png')).convert('RGB')
+                after = Image.open(output / (prefix + 'shade-1x.png')).convert('RGB')
+                icon = (397, 257, 419, 279)
+                assert before.crop(icon).tobytes() != after.crop(icon).tobytes()
+                assert before.getpixel((650, 400)) != after.getpixel((650, 400))
+                pointer.click()
+            check_shade('')
             pointer.move(476, 118, 1920, 1080)
             capture('inactive-close-hover-1x')
             pointer.move(106, 118, 1920, 1080)
@@ -190,6 +215,24 @@ with tempfile.TemporaryDirectory(prefix='holonight-labwc-smoke-') as temporary:
             pointer.click()
             pointer.move(610, 389, 960, 540)
             capture('workspace-right-edge-2x')
+            pointer.socket.close()
+            client.terminate()
+            client.wait(timeout=5)
+            compositor.terminate()
+            compositor.wait(timeout=5)
+            env.pop('WAYLAND_DISPLAY')
+            env.pop('LABWC_PID')
+            compositor = subprocess.Popen(['labwc', '-C', str(config)], env=env, stdout=log, stderr=log)
+            for _ in range(100):
+                sockets = [x for x in runtime.glob('wayland-*') if not x.name.endswith('.lock')]
+                if sockets: break
+                time.sleep(.05)
+            env['WAYLAND_DISPLAY'] = sockets[0].name
+            subprocess.run(['wlr-randr', '--output', 'HEADLESS-1', '--custom-mode', '1920x1080', '--scale', '1'], env=env, check=True)
+            client = subprocess.Popen([sys.executable, __file__, '--client'], env=env, stdout=log, stderr=log)
+            time.sleep(1)
+            pointer = Pointer(env)
+            check_shade('restart-')
             pointer.socket.close()
         finally:
             if client:

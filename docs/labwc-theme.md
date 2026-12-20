@@ -2,7 +2,7 @@
 
 The adapter owns the Accent window-decoration theme and its specialized control
 artwork. Qt supplies the semantic colors and resolved UI fonts; this component
-does not maintain a second palette. The Settings page is deferred. The managed HoloNight (labwc) session enables the theme when it uses its
+does not maintain a second palette. The managed HoloNight (labwc) session enables the theme when it uses its
 packaged config. Personal and standalone configurations select it in XML.
 
 ## Install and enable
@@ -16,7 +16,7 @@ requires a runnable generator, as this build executes the semantic Qt resolver.
 
 Back up your `rc.xml` and `themerc-override` before enabling the theme. Merge
 [labwc-theme.xml](labwc-theme.xml) into your existing `<theme>` section; do not
-replace your complete configuration with the example. The default layout is
+replace your complete configuration with the example. The example layout is
 `:iconify,max,close`, with no application icon. Decoration layout, corner radius,
 shadows, and maximized decoration policy stay user-managed in XML. Client-side
 decoration policy is unchanged.
@@ -170,3 +170,30 @@ A conflict skips the whole labwc update, preserving both generated assets and rc
 For the observed `ActiveWindow/size` mismatch, ownership records `13` while rc.xml contains `12`; the historical writer is unknown. Back up the labwc configuration and ownership state before editing. In the reported rc.xml target, reconcile only `<font place="ActiveWindow"><size>` to the recorded `13`, keeping unrelated XML unchanged. Review the backup/diff, then use Settings → Integrations → Reapply appearance (or the adapter apply command). The current configured family/size and colors will then be generated, with the existing point-to-pixel conversion. Do not delete ownership state or adopt modified files silently. No host reconciliation is performed automatically.
 
 When generated assets update but a live compositor reload is unavailable, the result reports that explicitly. Review the update, then use `systemctl --user reload wayland-wm@labwc.service` in a managed labwc session or `labwc --reconfigure` in a standalone session.
+
+## Native titlebar layout
+
+The protocol v1 capability `labwc-titlebar` covers two independent operations.
+Both use the adapter lock and the single effective `rc.xml` in
+`HOLONIGHT_LABWC_CONFIG_DIR` or the XDG lookup path. Neither requires a
+selected theme or appearance file. A missing layout reads as
+`icon:iconify,max,close`. Packaged and system configurations are read-only.
+
+```sh
+holonight-appearance-adapter labwc-titlebar-get --json
+holonight-appearance-adapter labwc-titlebar-set --json \
+  --expected-path "$path" --expected-layout "$layout" --layout ':shade,iconify,max,close'
+```
+
+Use the returned `titlebar.path` and `titlebar.layout` as the expectations
+and check `titlebar.editable` before editing. The sides are separated by a
+colon. Each may be empty. Each of `icon,menu,shade,iconify,max,close,desk`
+can occur once in total. An unexpected path or competing layout returns
+`labwc/titlebar` conflict with the current snapshot. Matching layouts at
+the same path succeed without writing or reloading.
+
+The setter edits the latest DOM and commits atomically. XML formatting may
+change. A separate `labwc/reload` unavailable outcome leaves the saved file
+intact. Layout never enters the appearance ownership journal. External
+writers that ignore the adapter lock can still race the final replacement.
+Merged and arbitrary command-line configuration files are outside this contract.

@@ -97,7 +97,8 @@ ReplacementPolicy& replacementPolicy() {
   return policy;
 }
 
-int respond(QString operation, const QList<Output>& outputs, bool hard_error = false) {
+int respond(QString operation, const QList<Output>& outputs, bool hard_error = false,
+            const QJsonObject& titlebar = {}) {
   bool degraded = false;
   QJsonArray encoded;
   for (const Output& output : outputs) {
@@ -113,16 +114,17 @@ int respond(QString operation, const QList<Output>& outputs, bool hard_error = f
   } else if (degraded) {
     result = QStringLiteral("degraded");
   }
-  const QJsonObject root{
+  QJsonObject root{
       {QStringLiteral("protocol_version"), kProtocolVersion},
       {QStringLiteral("operation"), operation},
       {QStringLiteral("result"), result},
       {QStringLiteral("success"), !hard_error},
       {QStringLiteral("degraded"), degraded},
       {QStringLiteral("outputs"), encoded},
-      {QStringLiteral("capabilities"), QJsonArray{"replace-policy"}},
+      {QStringLiteral("capabilities"), QJsonArray{"replace-policy", "labwc-titlebar"}},
       {QStringLiteral("backup_location"), replacementPolicy().backup_location},
   };
+  if (!titlebar.isEmpty()) root.insert("titlebar", titlebar);
   QFile standard_output;
   if (!standard_output.open(stdout, QIODevice::WriteOnly)) {
     return 1;
@@ -1270,6 +1272,9 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
             },
         },
         true);
+  }
+  if (operation == "labwc-titlebar-get" || operation == "labwc-titlebar-set") {
+    return labwcTitlebar(arguments);
   }
   if (const auto state = readJsonObject(statePath()); state) {
     replacementPolicy().backup_location = state->value("backup_location").toString();

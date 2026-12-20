@@ -595,7 +595,7 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
 }
 void reloadLabwc(QList<Output>& outputs) {
   if (!std::ranges::any_of(outputs, [](const Output& output) {
-        return (output.name == "labwc/theme" && output.status == "applied") ||
+        return ((output.name == "labwc/theme" || output.name == "labwc/titlebar") && output.status == "applied") ||
                (output.name.startsWith("labwc/") && output.status == "restored");
       })) {
     return;
@@ -605,7 +605,10 @@ void reloadLabwc(QList<Output>& outputs) {
         .name = "labwc/reload",
         .status = "unavailable",
         .mode = "live",
-        .diagnostic = "generated assets remain valid; live compositor reload unavailable: " + reason,
+        .diagnostic = (outputs.first().name == "labwc/titlebar"
+                           ? "titlebar saved; live compositor reload unavailable: "
+                           : "generated assets remain valid; live compositor reload unavailable: ") +
+                      reason,
     });
   };
   bool valid = false;
@@ -661,4 +664,101 @@ void reloadLabwc(QList<Output>& outputs) {
   if (::kill(static_cast<pid_t>(pid), SIGHUP) != 0) {
     unavailable("standalone labwc reload failed");
   }
+}
+
+bool validTitlebarLayout(const QString& layout) {
+  const QStringList supported{"icon", "menu", "shade", "iconify", "max", "close", "desk"};
+  QStringList used;
+  if (layout.count(':') != 1) return false;
+  for (const auto& side : layout.split(':')) {
+    if (side.isEmpty()) continue;
+    for (const auto& id : side.split(',')) {
+      if (!supported.contains(id) || used.contains(id)) return false;
+      used.append(id);
+    }
+  }
+  return true;
+}
+
+bool personalLabwcFile(const QFileInfo& file) {
+  if (labwcUsesPackagedConfig() || file.isSymLink()) return false;
+  const auto directory = file.absoluteDir().canonicalPath();
+  for (const auto& base : qEnvironmentVariable("XDG_CONFIG_DIRS", "/etc/xdg").split(':', Qt::SkipEmptyParts)) {
+    if (!directory.isEmpty() && directory == QDir(base + "/labwc").canonicalPath()) return false;
+  }
+  auto parent = file.absoluteDir();
+  while (!parent.exists()) {
+    const auto above = QFileInfo(parent.absolutePath()).absoluteDir();
+    if (above == parent) return false;
+    parent = above;
+  }
+  return QFileInfo(parent.absolutePath()).isWritable() &&
+         (!file.exists() || (file.isFile() && file.isWritable() && file.ownerId() == getuid()));
+}
+
+int labwcTitlebar(const QStringList& args) {
+  const auto operation = args.at(1);
+  const QFileInfo file(labwcDirectory() + "/rc.xml");
+  const auto path = file.exists() ? file.canonicalFilePath() : file.absoluteFilePath();
+  const bool editable = personalLabwcFile(file);
+  QJsonObject state{{"path", path}, {"editable", editable}};
+  auto finish = [&](const QString& status, const QString& message = {}) {
+    QList<Output> outputs{{.name = "labwc/titlebar", .status = status, .mode = "live", .diagnostic = message}};
+    reloadLabwc(outputs);
+    return respond(operation, outputs, status == "error", state);
+  };
+  QDomDocument doc;
+  if (file.exists()) {
+    if (!labwcDocument(path, doc)) return finish("error", "Cannot read a valid labwc configuration.");
+  } else {
+    doc.appendChild(doc.createElement("labwc_config"));
+  }
+  // Build missing nodes only in memory. Reject alternate or repeated definitions.
+  auto node = doc.documentElement();
+  for (const QString& tag : QStringList{"theme", "titlebar", "layout"}) {
+    QDomElement found;
+    const auto attributes = node.attributes();
+    for (int i = 0; i < attributes.count(); ++i) {
+      if (attributes.item(i).nodeName().compare(tag, Qt::CaseInsensitive) == 0)
+        return finish("error", "Unsupported titlebar attribute.");
+    }
+    for (auto child = node.firstChildElement(); !child.isNull(); child = child.nextSiblingElement()) {
+      if (child.tagName().compare(tag, Qt::CaseInsensitive) != 0) continue;
+      if (!found.isNull()) return finish("error", "Ambiguous titlebar configuration.");
+      found = child;
+    }
+    if (found.isNull()) {
+      found = doc.createElement(tag);
+      node.appendChild(found);
+      if (tag == "layout") found.appendChild(doc.createTextNode("icon:iconify,max,close"));
+    }
+    node = found;
+  }
+  const auto current = node.text().trimmed();
+  if (!node.firstChildElement().isNull() || !validTitlebarLayout(current))
+    return finish("error", "Unsupported titlebar layout.");
+  state.insert("layout", current);
+  if (operation == "labwc-titlebar-get") return finish("unchanged");
+  auto option = [&](const QString& name) {
+    const auto index = args.indexOf(name);
+    return index > 0 && args.count(name) == 1 ? args.value(index + 1) : QString{};
+  };
+  const auto expected = option("--expected-layout");
+  const auto desired = option("--layout");
+  const auto target = option("--expected-path");
+  if (!validTitlebarLayout(expected) || !validTitlebarLayout(desired) || target.isEmpty())
+    return finish("error", "Invalid titlebar request.");
+  if (path != target || (current != expected && current != desired))
+    return finish("conflict", "The titlebar configuration changed externally.");
+  if (current == desired) return finish("unchanged");
+  if (!editable) return finish("error", "The labwc configuration is read-only.");
+  for (auto child = node.firstChild(); !child.isNull();) {
+    const auto next = child.nextSibling();
+    if (child.isText() || child.isCDATASection()) node.removeChild(child);
+    child = next;
+  }
+  node.appendChild(doc.createTextNode(desired));
+  if (!setFileValue(path, doc.toString())) return finish("error", "Could not save the labwc configuration.");
+  state.insert("layout", desired);
+  return finish("applied");
 }

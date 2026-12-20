@@ -66,6 +66,53 @@ esac
                         XDG_DATA_HOME=str(root / 'packaged-data'), XDG_STATE_HOME=str(root / 'packaged-state'))
     packaged_theme = root / 'packaged-data/themes/HoloNight/labwc'
     packaged_bytes = packaged_rc.read_bytes()
+    def titlebar(desired=None, expected='icon:iconify,max,close', environment=env, target=rc, ok=True):
+        args = ['labwc-titlebar-get'] if desired is None else [
+            'labwc-titlebar-set', '--expected-path', str(target), '--expected-layout', expected, '--layout', desired]
+        result = subprocess.run([adapter, *args, '--json'], env=environment, capture_output=True, text=True)
+        assert (result.returncode == 0) == ok, result.stdout
+        return json.loads(result.stdout)
+
+    system_rc = root / 'title-system/labwc/rc.xml'
+    system_rc.parent.mkdir(parents=True)
+    system_rc.write_text(original)
+    system_env = dict(env, HOLONIGHT_LABWC_CONFIG_DIR='', XDG_CONFIG_DIRS=str(root / 'title-system'))
+    assert not titlebar(environment=system_env)['titlebar']['editable']
+    titlebar(':', environment=system_env, target=system_rc, ok=False)
+    assert system_rc.read_text() == original
+    system_rc.rename(root / 'unused-system.xml')
+    assert not titlebar(environment=packaged_env)['titlebar']['editable']
+    titlebar(':', environment=packaged_env, target=packaged_rc, ok=False)
+    assert titlebar()['titlebar'] == dict(layout='icon:iconify,max,close', path=str(rc), editable=True)
+    assert rc.read_text() == original
+    full = 'icon,menu,desk:shade,iconify,max,close'
+    rc.write_text(original.replace('<name>HoloNight</name>', '<name>Other</name>'))
+    assert titlebar(full)['outputs'][1]['status'] == 'unavailable'
+    assert ET.parse(rc).findtext('theme/name') == 'Other'
+    rc.write_text(rc.read_text().replace('<name>Other</name>', '<name>HoloNight</name>'))
+    assert titlebar()['titlebar']['layout'] == full
+    assert len(titlebar(full)['outputs']) == 1
+    assert titlebar(':')['outputs'][0]['status'] == 'conflict'
+    assert titlebar(':', full, target=packaged_rc)['outputs'][0]['status'] == 'conflict'
+    assert '<!--keep-->' in rc.read_text() and ET.parse(rc).find('keyboard') is not None
+    assert ET.parse(rc).findtext('theme/font/name') == 'Old'
+    assert not (root / 'state/holonight/appearance-adapters.json').exists()
+    run()
+    run('revert')
+    assert titlebar()['titlebar']['layout'] == full
+    for bad in ('close:close', 'bogus:', '::', 'icon,:'):
+        titlebar(bad, full, ok=False)
+    for bad in ('<invalid', '<theme/><theme/>', '<theme><titlebar><layout>:bad</layout></titlebar></theme>'):
+        raw = f'<labwc_config>{bad}</labwc_config>'
+        rc.write_text(raw)
+        titlebar(':', ok=False)
+        assert rc.read_text() == raw
+    rc.write_text('<labwc_config/>')
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(titlebar, [':', 'close:']))
+    assert sorted(r['outputs'][0]['status'] for r in results) == ['applied', 'conflict']
+    assert ET.parse(rc).findtext('theme/titlebar/layout') in (':', 'close:')
+    rc.write_text(original)
     try:
         assert run(environment=packaged_env)['labwc/theme']['status'] == 'applied'
         dark = (packaged_theme / 'themerc').read_bytes()
@@ -216,6 +263,12 @@ esac
     with subprocess.Popen([sys.argv[2]], stdout=subprocess.PIPE, text=True) as compositor:
         try:
             assert compositor.stdout.readline().strip() == 'ready'
+            probe_env = dict(env, LABWC_PID=str(compositor.pid))
+            assert titlebar(':shade,close', environment=probe_env)['result'] == 'success'
+            assert select.select([compositor.stdout], [], [], 2)[0]
+            assert compositor.stdout.readline().strip() == 'reload'
+            titlebar(':shade,close', environment=probe_env)
+            assert not select.select([compositor.stdout], [], [], 0.1)[0]
             live_env = dict(env, LABWC_PID=str(compositor.pid), TEST_ACTIVE='active', TEST_MAIN_PID='1')
             appearance.write_text(fixture.replace('holonight-dark', 'holonight-mocha').replace('accent = "blue"', 'accent = "violet"'))
             result = run(environment=live_env)
@@ -277,6 +330,7 @@ esac
     locked_config.chmod(0o555)
     font_env = dict(env, XDG_DATA_HOME=str(root / 'font-failure-data'), XDG_STATE_HOME=str(root / 'font-failure-state'))
     try:
+        titlebar(':', environment=dict(env, HOLONIGHT_LABWC_CONFIG_DIR=str(locked_config)), target=locked_rc, ok=False)
         result = subprocess.run([adapter, 'apply', '--appearance', str(appearance), '--labwc-config', str(locked_config), '--json'], env=font_env, capture_output=True, text=True)
         assert result.returncode == 1 and 'transaction rolled back' in result.stdout
         assert locked_rc.read_text() == original

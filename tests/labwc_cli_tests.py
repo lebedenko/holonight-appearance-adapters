@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as temporary:
     env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'),
                XDG_DATA_HOME=str(root / 'data'), XDG_STATE_HOME=str(root / 'state'),
                XDG_CONFIG_DIRS=str(root / 'system'), GSETTINGS_BACKEND='keyfile', LABWC_PID='', HOLONIGHT_LABWC_CONFIG_DIR=str(root / 'custom'))
-    for key in ('HOLONIGHT_SESSION_READY', 'HOLONIGHT_SESSION_MODE', 'HOLONIGHT_SESSION_RUN_DIR', 'HOLONIGHT_LABWC_PACKAGED_CONFIG_DIR'):
+    for key in ('HOLONIGHT_LABWC_EFFECTIVE_CONFIG', 'HOLONIGHT_SESSION_READY', 'HOLONIGHT_SESSION_MODE', 'HOLONIGHT_SESSION_RUN_DIR', 'HOLONIGHT_LABWC_PACKAGED_CONFIG_DIR'):
         env.pop(key, None)
     tools = root / 'bin'
     tools.mkdir()
@@ -473,4 +473,47 @@ esac
     before = (theme / 'themerc').read_bytes()
     assert run(extra=('--policy', 'replace'))['labwc/selection']['status'] == 'delegated'
     assert (theme / 'themerc').read_bytes() == before
+    runtime = root / 'holonight-session-test'
+    runtime.mkdir(mode=0o700)
+    effective = runtime / 'rc.xml'
+    managed = dict(env, XDG_RUNTIME_DIR=str(root), HOLONIGHT_LABWC_EFFECTIVE_CONFIG=str(effective))
+    legacy = json.loads(state_path.read_text())['entries']
+    rc.write_text(rc.read_text().replace('Other', 'HoloNight').replace('<size>16</size>', '<size>17</size>', 1))
+    source = rc.read_bytes(), override.read_bytes()
+    run('labwc-render', environment=managed)
+    doc = ET.parse(effective)
+    assert doc.findtext('theme/font/name') == 'Inter'
+    assert doc.findtext('theme/font/size') == '12'
+    assert doc.findtext('theme/icon') == 'HoloNight-Dark'
+    assert doc.findtext('theme/font[@place="ActiveWindow"]/size') == '17'
+    assert doc.find('theme/font[@place="InactiveWindow"]/name') is None
+    for policy in [(), ('--policy', 'replace')]:
+        assert run(extra=policy, environment=managed)['labwc/config']['status'] == 'unchanged'
+        assert (rc.read_bytes(), override.read_bytes()) == source
+    for key, entry in legacy.items():
+        if entry['kind'] in ('labwc-font', 'labwc-override'):
+            assert json.loads(state_path.read_text())['entries'][key] == entry
+    for xml in ['<labwc_config/>', '<labwc_config><theme><name>Other</name><font><size>18</size></font>'
+                '<font place="MenuItem"><name>Custom</name></font></theme>'
+                '<keyboard><keybind key="W-a"><action name="Execute" command="test" /></keybind></keyboard></labwc_config>']:
+        rc.write_text(xml)
+        run('labwc-render', environment=managed)
+        stamp = effective.stat().st_mtime_ns
+        assert run('status', environment=managed)['labwc/config']['status'] == 'unchanged'
+        run('labwc-render', environment=managed)
+        assert effective.stat().st_mtime_ns == stamp
+        assert rc.read_text() == xml
+    assert ET.parse(effective).findtext('theme/name') == 'Other'
+    assert ET.parse(effective).findall('theme/font')[1].findtext('size') == '18'
+    rc.write_text('<labwc_config><theme><icon>Adwaita</icon><font place="OnScreenDisplay">'
+                  '<name>Custom</name><weight>bold</weight></font></theme></labwc_config>')
+    run('labwc-render', environment=managed)
+    doc = ET.parse(effective)
+    assert doc.findtext('theme/name') == 'HoloNight' and doc.findtext('theme/icon') == 'Adwaita'
+    assert doc.findtext('theme/font[@place="OnScreenDisplay"]/name') == 'Custom'
+    assert doc.findtext('theme/font[@place="OnScreenDisplay"]/weight') == 'bold'
+    valid = effective.read_bytes()
+    rc.write_text('<broken>')
+    run('labwc-render', check=False, environment=managed)
+    assert effective.read_bytes() == valid
 print('labwc CLI checks passed')

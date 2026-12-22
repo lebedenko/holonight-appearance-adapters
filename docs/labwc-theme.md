@@ -2,10 +2,26 @@
 
 The adapter owns the Accent window-decoration theme and its specialized control
 artwork. Qt supplies the semantic colors and resolved UI fonts; this component
-does not maintain a second palette. The managed HoloNight (labwc) session enables the theme when it uses its
-packaged config. Personal and standalone configurations select it in XML.
+does not maintain a second palette. Managed HoloNight Desktop and HoloNight (labwc) inherit
+the theme for both packaged and personal configurations.
 
-## Install and enable
+## Managed appearance
+
+JSON v1 capability `labwc-managed-appearance` enables `labwc-render --appearance PATH --json`.
+The adapter reads `HOLONIGHT_LABWC_CONFIG_DIR/rc.xml` and atomically writes only
+the session copy named by `HOLONIGHT_LABWC_EFFECTIVE_CONFIG`. The value `native`
+disables synchronization. Apply and Reapply share this renderer. Status compares
+the copy against the same projection. Explicit titlebar edits still target the source.
+
+A leading global font sets the UI family and point size for titles, menus and
+the switcher. Later native declarations win per field. Unchanged legacy font
+values are omitted from the copy while their ownership records remain intact.
+An explicit theme or icon overrides just that field. Only HoloNight selects
+asset generation. Native overrides remain in force even during replacement.
+Shell requests `--reload-native` for changes to menu or override files. Changes
+share the existing UWSM PID validation and transaction lock.
+
+## Standalone installation and configuration
 
 Build and install the adapter normally. CMake generates the default dark theme
 from Qt's default resolved appearance and installs `themerc` and 36 SVGs below
@@ -64,7 +80,7 @@ close, menu, shade/unshade, and all-desktops toggles. SVGs use explicit colors,
 1.5-pixel rounded strokes, and labwc's state-specific filenames. Close hover uses
 semantic error/error-foreground colors; other hover backgrounds use hover surface.
 
-`ActiveWindow`, `InactiveWindow`, `MenuItem` and `MenuHeader` font `name` and
+In standalone mode, `ActiveWindow`, `InactiveWindow`, `MenuItem` and `MenuHeader` font `name` and
 `size` values are updated. All four places follow resolved `ui_font` and `ui_font_size`; decorative title-font
 settings do not affect server-side decorations. UI points convert to logical pixels at 96 DPI, rounded to the nearest integer
 (e.g. 10 pt → 13 px, 18 pt → 24 px). OSD fonts, font weights/slants, comments,

@@ -188,6 +188,77 @@ bool labwcSet(const QJsonObject& entry, const std::optional<QString>& value) {
              ? setFileValue(entry["target"].toString(), value)
              : setLabwcFontValue(entry["target"].toString(), entry["key"].toString(), value);
 }
+QString effectiveLabwcPath() {
+  return qEnvironmentVariable("HOLONIGHT_LABWC_EFFECTIVE_CONFIG");
+}
+
+bool managedLabwc() { return !effectiveLabwcPath().isEmpty(); }
+
+struct ManagedLabwc {
+  QString xml;
+  bool holoNight = false;
+};
+
+std::optional<ManagedLabwc> renderLabwc(const Holonight::ResolvedAppearance& appearance,
+                                       const QJsonObject& entries, QList<Output>& outputs) {
+  const auto source = labwcDirectory() + "/rc.xml";
+  const QFileInfo target(effectiveLabwcPath());
+  const QFileInfo parent(target.absolutePath());
+  const auto runtime = QFileInfo(qEnvironmentVariable("XDG_RUNTIME_DIR")).canonicalFilePath();
+  if (runtime.isEmpty() || !target.isAbsolute() || target.fileName() != "rc.xml" || target.isSymLink() ||
+      !parent.fileName().startsWith("holonight-session-") || parent.isSymLink() ||
+      parent.dir().canonicalPath() != runtime || parent.ownerId() != getuid() ||
+      parent.permissions() & (QFile::ReadGroup | QFile::WriteGroup | QFile::ExeGroup |
+                              QFile::ReadOther | QFile::WriteOther | QFile::ExeOther) ||
+      parent.canonicalFilePath() == QFileInfo(labwcDirectory()).canonicalFilePath()) {
+    outputs.append({"labwc/config", "error", "live", "invalid private session configuration path"});
+    return std::nullopt;
+  }
+
+  QDomDocument doc;
+  if (!labwcDocument(source, doc)) {
+    outputs.append({"labwc/config", "error", "live", "invalid or unreadable " + source});
+    return std::nullopt;
+  }
+  // Only the first matching field was ever written by the standalone adapter.
+  for (auto it = entries.begin(); it != entries.end(); ++it) {
+    if (!it.key().startsWith("labwc/font/")) continue;
+    const auto entry = it.value().toObject();
+    if (entry["target"] != source || entry["kind"] != "labwc-font") continue;
+    const auto key = it.key().mid(11);
+    auto font = fontElement(doc, key.section('/', 0, 0));
+    auto field = font.firstChildElement(key.section('/', 1, 1));
+    if (!field.isNull() && field.text() == entry["last"].toString()) font.removeChild(field);
+  }
+
+  auto root = doc.documentElement();
+  auto theme = root.firstChildElement("theme");
+  if (theme.isNull()) theme = root.appendChild(doc.createElement("theme")).toElement();
+  auto append = [&doc](QDomElement parent, const QString& key, const QString& value) {
+    parent.appendChild(doc.createElement(key)).appendChild(doc.createTextNode(value));
+  };
+  // labwc applies an unqualified font to all five places, then processes
+  // subsequent declarations field by field in document order.
+  auto defaults = doc.createElement("font");
+  append(defaults, "name", appearance.ui_font);
+  append(defaults, "size", QString::number(appearance.ui_font_size));
+  theme.insertBefore(defaults, theme.firstChild());
+  auto inherit = [&](const QString& key, const QString& fallback) {
+    QString value;
+    for (auto group = theme; !group.isNull(); group = group.nextSiblingElement("theme")) {
+      if (group.hasAttribute(key)) value = group.attribute(key);
+      for (auto item = group.firstChildElement(key); !item.isNull(); item = item.nextSiblingElement(key))
+        value = item.text().trimmed();
+    }
+    if (!value.isEmpty()) return value;
+    append(theme, key, fallback);
+    return fallback;
+  };
+  const bool selected = inherit("name", "HoloNight") == "HoloNight";
+  inherit("icon", appearance.icon_theme);
+  return ManagedLabwc{doc.toString(-1), selected};
+}
+
 bool labwcSelected(QList<Output>& outputs) {
   const QString path = labwcDirectory() + "/rc.xml";
   QDomDocument doc;
@@ -264,7 +335,7 @@ QMap<QString, QString> labwcExpected(const Holonight::ResolvedAppearance& resolv
   if (filesOut != nullptr) {
     *filesOut = std::move(files);
   }
-  if (labwcUsesPackagedConfig()) {
+  if (managedLabwc() || labwcUsesPackagedConfig()) {
     return expected;
   }
   for (const QString& place : {
@@ -339,6 +410,7 @@ bool recoverLabwc() {
       if (current == original) {
         continue;
       }
+      if (managedLabwc() && entry["kind"] != "labwc-file") return false;
       if (current != std::optional<QString>(entry["last"].toString()) || !labwcSet(entry, original)) {
         return false;
       }
@@ -502,7 +574,7 @@ bool recordLabwcOverride(bool assetsOwned, const QMap<QString, QByteArray>& file
 
 bool prepareLabwcExpected(QMap<QString, QString>& expected, const QJsonObject& entries, QList<Output>& outputs,
                           const QString& directory, const QString& configPath) {
-  if (QFileInfo(configPath).isSymLink()) {
+  if (!managedLabwc() && QFileInfo(configPath).isSymLink()) {
     return false;
   }
   for (auto it = expected.begin(); it != expected.end(); ++it) {
@@ -528,14 +600,27 @@ bool prepareLabwcExpected(QMap<QString, QString>& expected, const QJsonObject& e
 
 bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& entries, QList<Output>& outputs,
                 QList<Undo>& undo) {
-  if (!labwcSelected(outputs)) {
+  if (effectiveLabwcPath() == "native") return true;
+  if (managedLabwc()) {
+    const auto rendered = renderLabwc(appearance, entries, outputs);
+    if (!rendered) return false;
+    const auto path = effectiveLabwcPath();
+    const auto previous = fileValue(path);
+    const bool changed = previous != rendered->xml;
+    if (changed) {
+      if (!setFileValue(path, rendered->xml)) return false;
+      undo.append({Undo::Kind::File, path, {}, previous});
+    }
+    outputs.append({"labwc/config", changed ? "applied" : "unchanged", "live", {}});
+    if (!rendered->holoNight) return true;
+  } else if (!labwcSelected(outputs)) {
     return !std::ranges::any_of(
         outputs, [](const Output& output) { return output.name == "labwc/selection" && output.status == "conflict"; });
   }
   QMap<QString, QByteArray> files;
   auto expected = labwcExpected(appearance, &files);
-  const bool packaged = labwcUsesPackagedConfig();
-  if (packaged || !replacementPolicy().replace) {
+  const bool assetsOnly = managedLabwc() || labwcUsesPackagedConfig();
+  if (assetsOnly || !replacementPolicy().replace) {
     labwcOverrides(files, outputs);
   }
   const QString directory = labwcThemeDirectory();
@@ -574,7 +659,7 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
   QJsonObject before;
   QJsonObject intended;
   bool changed = recordLabwcChanges(expected, directory, configPath, entries, undo, before, intended);
-  if (!packaged && !recordLabwcOverride(assetsOwned, files, entries, outputs, undo, before, intended, changed)) {
+  if (!assetsOnly && !recordLabwcOverride(assetsOwned, files, entries, outputs, undo, before, intended, changed)) {
     return false;
   }
   if (changed) {
@@ -595,7 +680,8 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
 }
 void reloadLabwc(QList<Output>& outputs) {
   if (!std::ranges::any_of(outputs, [](const Output& output) {
-        return ((output.name == "labwc/theme" || output.name == "labwc/titlebar") && output.status == "applied") ||
+        return ((output.name == "labwc/native" || output.name == "labwc/config" ||
+                 output.name == "labwc/theme" || output.name == "labwc/titlebar") && output.status == "applied") ||
                (output.name.startsWith("labwc/") && output.status == "restored");
       })) {
     return;
@@ -639,7 +725,7 @@ void reloadLabwc(QList<Output>& outputs) {
   const auto lines = properties.value_or(QByteArray{}).split('\n');
   const bool active = lines.contains("ActiveState=active");
   const bool ownsPid = lines.contains("MainPID=" + QByteArray::number(pid));
-  const bool managed = qEnvironmentVariable("HOLONIGHT_SESSION_READY") == "1" ||
+  const bool managed = managedLabwc() || qEnvironmentVariable("HOLONIGHT_SESSION_READY") == "1" ||
                        qEnvironmentVariable("HOLONIGHT_SESSION_MODE") == "uwsm" ||
                        qEnvironmentVariableIsSet("HOLONIGHT_SESSION_RUN_DIR");
   if (active && ownsPid) {
@@ -704,7 +790,7 @@ int labwcTitlebar(const QStringList& args) {
   QJsonObject state{{"path", path}, {"editable", editable}};
   auto finish = [&](const QString& status, const QString& message = {}) {
     QList<Output> outputs{{.name = "labwc/titlebar", .status = status, .mode = "live", .diagnostic = message}};
-    reloadLabwc(outputs);
+    if (!managedLabwc() || effectiveLabwcPath() == "native") reloadLabwc(outputs);
     return respond(operation, outputs, status == "error", state);
   };
   QDomDocument doc;

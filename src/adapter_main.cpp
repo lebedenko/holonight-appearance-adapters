@@ -121,7 +121,7 @@ int respond(QString operation, const QList<Output>& outputs, bool hard_error = f
       {QStringLiteral("success"), !hard_error},
       {QStringLiteral("degraded"), degraded},
       {QStringLiteral("outputs"), encoded},
-      {QStringLiteral("capabilities"), QJsonArray{"replace-policy", "labwc-titlebar"}},
+      {QStringLiteral("capabilities"), QJsonArray{"replace-policy", "labwc-titlebar", "labwc-managed-appearance"}},
       {QStringLiteral("backup_location"), replacementPolicy().backup_location},
   };
   if (!titlebar.isEmpty()) root.insert("titlebar", titlebar);
@@ -695,7 +695,7 @@ std::optional<int> prepareReplacementBackup(const Tier1Projection& projection, c
       configHome() + "/gtk-4.0/settings.ini",
       configHome() + "/kdeglobals",
   };
-  if (!labwcUsesPackagedConfig()) {
+  if (!managedLabwc() && !labwcUsesPackagedConfig()) {
     paths.append(labwcDirectory() + "/rc.xml");
     paths.append(labwcDirectory() + "/themerc-override");
   }
@@ -755,12 +755,15 @@ std::optional<int> prepareReplacementBackup(const Tier1Projection& projection, c
   return std::nullopt;
 }
 
-int apply(const QString& appearance) {
+int apply(const QString& appearance, const QString& operation) {
+  const bool render = operation == "labwc-render";
+  if (render && (!managedLabwc() || effectiveLabwcPath() == "native"))
+    return respond(operation, {{"labwc/config", "error", "live", "managed session path required"}}, true);
   QString diagnostic;
   CanonicalInput input;
   const auto snapshot = loadSnapshot(appearance, &diagnostic, &input);
   if (!snapshot) {
-    return respond(QStringLiteral("apply"),
+    return respond(operation,
                    {
                        {
                            .name = QStringLiteral("canonical"),
@@ -774,7 +777,7 @@ int apply(const QString& appearance) {
   const Tier1Projection projection = Holonight::Adapters::projectTier1(*snapshot);
   const auto state_document = readJsonObject(statePath());
   if (!state_document) {
-    return respond(QStringLiteral("apply"),
+    return respond(operation,
                    {
                        {
                            .name = QStringLiteral("state"),
@@ -803,16 +806,16 @@ int apply(const QString& appearance) {
     }
   }
 
-  if (!applyGSettings(projection, entries, outputs, undo)) {
-    return respond(QStringLiteral("apply"), outputs, true);
+  if (!render && !applyGSettings(projection, entries, outputs, undo)) {
+    return respond(operation, outputs, true);
   }
 
-  if (!applyGtkSettings(projection, entries, outputs, undo)) {
-    return respond(QStringLiteral("apply"), outputs, true);
+  if (!render && !applyGtkSettings(projection, entries, outputs, undo)) {
+    return respond(operation, outputs, true);
   }
 
-  if (!applyKdeSettings(*snapshot, entries, outputs, undo)) {
-    return respond(QStringLiteral("apply"), outputs, true);
+  if (!render && !applyKdeSettings(*snapshot, entries, outputs, undo)) {
+    return respond(operation, outputs, true);
   }
   if (!applyLabwc(input.appearance, entries, outputs, undo)) {
     if (restoreUndo(undo)) {
@@ -824,7 +827,7 @@ int apply(const QString& appearance) {
         .mode = "live",
         .diagnostic = "labwc update failed; transaction rolled back",
     });
-    return respond("apply", outputs, true);
+    return respond(operation, outputs, true);
   }
   if (!canonicalCurrent(appearance, input)) {
     return sourceChanged(outputs, undo, std::nullopt, state_existed);
@@ -834,7 +837,7 @@ int apply(const QString& appearance) {
   if (replacementPolicy().replace) {
     state["backup_location"] = replacementPolicy().backup_location;
   }
-  if (!writeJsonObject(statePath(), state)) {
+  if ((!render || state != *state_document) && !writeJsonObject(statePath(), state)) {
     if (restoreUndo(undo)) {
       finishLabwcRecovery();
     }
@@ -844,21 +847,25 @@ int apply(const QString& appearance) {
         .mode = QStringLiteral("live"),
         .diagnostic = QStringLiteral("adapter state could not be stored atomically"),
     });
-    return respond(QStringLiteral("apply"), outputs, true);
+    return respond(operation, outputs, true);
   }
   if (!canonicalCurrent(appearance, input)) {
     return sourceChanged(outputs, undo, state_document, state_existed);
   }
   finishLabwcRecovery();
-  if (std::ranges::any_of(undo, [](const Undo& item) {
+  if (render && QCoreApplication::arguments().contains("--reload-native")) {
+    outputs.append({"labwc/native", "applied", "live", {}});
+    reloadLabwc(outputs);
+  } else if (std::ranges::any_of(undo, [](const Undo& item) {
         return item.kind == Undo::Kind::File || item.kind == Undo::Kind::LabwcFont ||
                item.kind == Undo::Kind::LabwcOverride;
       })) {
-    reloadLabwc(outputs);
+    if (!render || qEnvironmentVariableIsSet("LABWC_PID")) reloadLabwc(outputs);
   }
   if (!canonicalCurrent(appearance, input)) {
     return sourceChanged(outputs, undo, state_document, state_existed);
   }
+  if (render) return respond(operation, outputs);
   outputs.append({
       .name = QStringLiteral("portal"),
       .status = QStringLiteral("delegated"),
@@ -1017,10 +1024,11 @@ Output statusEntry(const QString& name, const QJsonObject& entry, bool selected,
 }
 
 int status(const std::optional<QString>& appearance) {
+  CanonicalInput input;
   std::optional<Snapshot> snapshot;
   if (appearance) {
     QString diagnostic;
-    snapshot = loadSnapshot(*appearance, &diagnostic);
+    snapshot = loadSnapshot(*appearance, &diagnostic, &input);
     if (!snapshot) {
       return respond(QStringLiteral("status"),
                      {
@@ -1049,9 +1057,19 @@ int status(const std::optional<QString>& appearance) {
                    true);
   }
   QList<Output> outputs;
-  const bool selected = labwcSelected(outputs);
+  bool selected = false;
+  if (!managedLabwc()) {
+    selected = labwcSelected(outputs);
+  } else if (effectiveLabwcPath() != "native" && appearance) {
+    const auto rendered = renderLabwc(input.appearance, state->value("entries").toObject(), outputs);
+    if (!rendered) return respond("status", outputs, true);
+    selected = rendered->holoNight;
+    const bool current = fileValue(effectiveLabwcPath()) == rendered->xml;
+    outputs.append({"labwc/config", current ? "unchanged" : "conflict", "live",
+                    current ? "" : "effective configuration needs reconciliation"});
+  }
   auto labwcFiles = labwcStatusFiles(*state, appearance, expected);
-  if (!labwcFiles.isEmpty()) {
+  if (!labwcFiles.isEmpty() && (!managedLabwc() || selected)) {
     labwcOverrides(labwcFiles, outputs);
   }
   if (selected && !state->value("entries").toObject().contains("labwc/file/themerc")) {
@@ -1068,6 +1086,7 @@ int status(const std::optional<QString>& appearance) {
     if (entry.isEmpty()) {
       continue;
     }
+    if (managedLabwc() && iterator.key().startsWith("labwc/") && (!selected || entry["kind"] != "labwc-file")) continue;
     outputs.append(statusEntry(iterator.key(), entry, selected, snapshot, expected));
   }
   if (outputs.isEmpty()) {
@@ -1293,6 +1312,9 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
                      },
                      true);
     }
+    if (index < 0 && managedLabwc() && effectiveLabwcPath() != "native") {
+      return status(qEnvironmentVariable("HOLONIGHT_APPEARANCE_FILE", configHome() + "/holonight/appearance.toml"));
+    }
     return status(index < 0 ? std::nullopt : std::optional<QString>(arguments[index + 1]));
   }
   if (operation == QStringLiteral("revert")) {
@@ -1312,8 +1334,8 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
                    true);
   }
   const QString& appearance = arguments[appearance_index + 1];
-  if (operation == QStringLiteral("apply")) {
-    return apply(appearance);
+  if (operation == "apply" || operation == "labwc-render") {
+    return apply(appearance, operation);
   }
   if (operation == QStringLiteral("query")) {
     return query(appearance, arguments);

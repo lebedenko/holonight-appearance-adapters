@@ -35,6 +35,10 @@ fonts for window titles when `HoloNight` is selected in `rc.xml`. Installation i
 default dark fallback; see the guide for XML enablement, override conflicts,
 custom configuration directories, recovery, and visual smoke tests.
 
+The [managed keyboard projection](docs/sdd/keyboard-shortcuts.md) applies
+the Shortcuts profile to private Desktop and stock labwc sessions. It requires
+installed HoloNightConfig and HoloNightSystemServices Compositor packages.
+
 ## Dependency preparation and local CI
 
 Production requires Qt >=6.11, JSON-GLib, GIO and KConfig. `BUILD_KCONFIG=OFF`

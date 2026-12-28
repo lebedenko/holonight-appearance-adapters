@@ -516,4 +516,71 @@ esac
     rc.write_text('<broken>')
     run('labwc-render', check=False, environment=managed)
     assert effective.read_bytes() == valid
+    # Managed shortcuts always start from the native file. Preserve non-binding
+    # settings in every keyboard group, including labwc's case-insensitive tags.
+    personal = ('<labwc_config><theme><name>Other</name></theme>'
+                '<keyboard layoutScope="window"><repeatRate>35</repeatRate><default/>'
+                '<keybind key="W-p"><action name="Execute" command="personal"/></keybind></keyboard>'
+                '<Keyboard><repeatDelay>450</repeatDelay><KeyBind key="F8"/></Keyboard>'
+                '<mouse><default/></mouse><windowRules/><desktops/></labwc_config>')
+    rc.write_text(personal)
+    profile = root / 'config/holonight/shortcuts.toml'
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    shortcuts = """version = 1
+enabled = true
+approved = ["Super+a"]
+actions = [
+  {id="window.close", keys=[]},
+  {id="window.fullscreen", keys=["Super+a", "Ctrl+Shift+F10"]},
+  {id="custom.test", keys=["F11"], name="Test", argv=["echo", "a & b <foo>"]},
+  {id="shell.launcher", keys=["Super+Return"]},
+]
+"""
+    profile.write_text(shortcuts)
+    for variant in ('labwc', 'desktop'):
+        session = dict(managed, HOLONIGHT_LABWC_VARIANT=variant)
+        result = run('labwc-render', environment=session)
+        assert result['labwc/shortcuts/Super+Return']['status'] == 'conflict'
+        doc = ET.parse(effective)
+        assert doc.find('keyboard').get('layoutScope') == 'window'
+        assert doc.findtext('keyboard/repeatRate') == '35'
+        assert doc.findtext('Keyboard/repeatDelay') == '450'
+        assert doc.find('Keyboard/KeyBind') is None and doc.find('mouse/default') is not None
+        assert doc.find('windowRules') is not None and doc.find('desktops') is not None
+        assert len(doc.findall('keyboard/default')) == 1
+        keys = {item.get('key'): item.find('action') for item in doc.findall('keyboard/keybind')}
+        assert keys['A-F4'] is None and 'W-p' not in keys and 'W-Return' not in keys
+        for key in ('W-a', 'C-S-F10'):
+            assert keys[key].get('name') == 'ToggleFullscreen'
+        assert keys['F11'].get('command') == 'holonight-shortcut dispatch custom.test'
+        assert 'echo' not in effective.read_text()
+        assert run('status', environment=session)['labwc/config']['status'] == 'unchanged'
+        assert run('labwc-render', environment=session)['labwc/config']['status'] == 'unchanged'
+        assert rc.read_text() == personal
+    # A layout switcher has priority, including over an explicitly approved key.
+    profile.write_text(shortcuts.replace('Super+a', 'Super+space'))
+    layout = profile.with_name('keyboard.ini')
+    layout.write_text('[keyboard]\nlayouts=us;de;\nshortcut=grp:win_space_toggle\n')
+    result = run('labwc-render', environment=dict(managed, HOLONIGHT_LABWC_VARIANT='desktop'))
+    assert result['labwc/shortcuts/Super+space']['diagnostic'] == 'keyboard.layout'
+    assert ET.parse(effective).find('keyboard/keybind[@key="W-space"]') is None
+    previous = effective.read_bytes()
+    profile.write_text('invalid')
+    assert run('labwc-render', check=False, environment=managed)['labwc/shortcuts']['status'] == 'error'
+    assert effective.read_bytes() == previous
+    profile.write_text('version=1\nenabled=true\nactions=[]\napproved=[]\n')
+    live = dict(managed, LABWC_PID='1000000000', TEST_MAIN_PID='1000000000', TEST_ACTIVE='active',
+                TEST_RELOAD_LOG=str(reload_log))
+    strict = ('--require-reload',)
+    for failure in [{'TEST_RELOAD_STATUS': '1'}, {'TEST_MAIN_PID': '42'}]:
+        result = run('labwc-render', strict, check=False, environment=dict(live, **failure))
+        assert result['labwc/rollback']['status'] == 'restored'
+        assert effective.read_bytes() == previous
+    run('labwc-render', strict, environment=live)
+    doc = ET.parse(effective)
+    assert doc.find('keyboard/default') is not None and not doc.findall('keyboard/keybind')
+    profile.write_text(shortcuts.replace('enabled = true', 'enabled = false'))
+    run('labwc-render', strict, environment=live)
+    assert ET.parse(effective).find('keyboard/keybind/action').get('command') == 'personal'
+    assert rc.read_text() == personal
 print('labwc CLI checks passed')

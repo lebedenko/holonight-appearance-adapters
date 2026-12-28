@@ -28,7 +28,9 @@
 #include <csignal>
 #include <holonight/config/appearance.h>
 #include <holonight/config/appearance_document.h>
+#include <holonight/config/shortcuts.h>
 #include <holonight/config/store.h>
+#include <holonight_system/compositor/KeyboardShortcuts.h>
 #include <ranges>
 #include <unistd.h>
 
@@ -121,7 +123,8 @@ int respond(QString operation, const QList<Output>& outputs, bool hard_error = f
       {QStringLiteral("success"), !hard_error},
       {QStringLiteral("degraded"), degraded},
       {QStringLiteral("outputs"), encoded},
-      {QStringLiteral("capabilities"), QJsonArray{"replace-policy", "labwc-titlebar", "labwc-managed-appearance"}},
+      {QStringLiteral("capabilities"),
+       QJsonArray{"replace-policy", "labwc-titlebar", "labwc-managed-appearance", "labwc-shortcuts"}},
       {QStringLiteral("backup_location"), replacementPolicy().backup_location},
   };
   if (!titlebar.isEmpty()) root.insert("titlebar", titlebar);
@@ -852,16 +855,29 @@ int apply(const QString& appearance, const QString& operation) {
   if (!canonicalCurrent(appearance, input)) {
     return sourceChanged(outputs, undo, state_document, state_existed);
   }
-  finishLabwcRecovery();
-  if (render && QCoreApplication::arguments().contains("--reload-native")) {
+  const bool requireReload = render && QCoreApplication::arguments().contains("--require-reload");
+  bool reloaded = false;
+  if (requireReload || (render && QCoreApplication::arguments().contains("--reload-native"))) {
     outputs.append({"labwc/native", "applied", "live", {}});
-    reloadLabwc(outputs);
+    reloaded = reloadLabwc(outputs);
   } else if (std::ranges::any_of(undo, [](const Undo& item) {
-        return item.kind == Undo::Kind::File || item.kind == Undo::Kind::LabwcFont ||
-               item.kind == Undo::Kind::LabwcOverride;
-      })) {
+               return item.kind == Undo::Kind::File || item.kind == Undo::Kind::LabwcFont ||
+                      item.kind == Undo::Kind::LabwcOverride;
+             })) {
     if (!render || qEnvironmentVariableIsSet("LABWC_PID")) reloadLabwc(outputs);
   }
+  if (requireReload && !reloaded) {
+    const bool restored = restoreUndo(undo);
+    const bool stateRestored =
+        state == *state_document ||
+        (state_existed ? writeJsonObject(statePath(), *state_document) : QFile::remove(statePath()));
+    if (restored && stateRestored) finishLabwcRecovery();
+    outputs.append({"labwc/rollback", restored && stateRestored ? "restored" : "error", "live",
+                    restored && stateRestored ? "Reload failed. Restored the previous projection."
+                                              : "Reload failed and the previous projection could not be restored."});
+    return respond(operation, outputs, true);
+  }
+  finishLabwcRecovery();
   if (!canonicalCurrent(appearance, input)) {
     return sourceChanged(outputs, undo, state_document, state_existed);
   }

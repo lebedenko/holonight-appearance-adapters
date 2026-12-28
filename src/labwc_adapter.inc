@@ -188,28 +188,93 @@ bool labwcSet(const QJsonObject& entry, const std::optional<QString>& value) {
              ? setFileValue(entry["target"].toString(), value)
              : setLabwcFontValue(entry["target"].toString(), entry["key"].toString(), value);
 }
-QString effectiveLabwcPath() {
-  return qEnvironmentVariable("HOLONIGHT_LABWC_EFFECTIVE_CONFIG");
-}
+QString effectiveLabwcPath() { return qEnvironmentVariable("HOLONIGHT_LABWC_EFFECTIVE_CONFIG"); }
 
 bool managedLabwc() { return !effectiveLabwcPath().isEmpty(); }
+
+// labwc reads all keyboard sections, matching element names case insensitively.
+// Keep the sections (and their attributes), but replace their bindings as one set.
+QDomElement managedKeyboard(QDomDocument& doc) {
+  auto root = doc.documentElement();
+  for (auto group = root.firstChildElement(); !group.isNull(); group = group.nextSiblingElement()) {
+    if (group.tagName().compare("keyboard", Qt::CaseInsensitive) != 0) continue;
+    for (auto child = group.firstChildElement(); !child.isNull();) {
+      const auto next = child.nextSiblingElement();
+      const auto tag = child.tagName().toLower();
+      if (tag == "keybind" || tag == "default") group.removeChild(child);
+      child = next;
+    }
+  }
+  auto keyboard = root.firstChildElement("keyboard");
+  if (keyboard.isNull()) keyboard = root.appendChild(doc.createElement("keyboard")).toElement();
+  // Explicit defaults precede overrides. An actionless keybind removes a default
+  // during labwc deduplication, after the implicit fallback has been evaluated.
+  keyboard.appendChild(doc.createElement("default"));
+  return keyboard;
+}
+
+QString labwcKey(const QString& combo) {
+  static const QMap<QString, QString> modifiers{{"Super", "W"}, {"Ctrl", "C"}, {"Alt", "A"}, {"Shift", "S"}};
+  auto parts = combo.split('+');
+  for (qsizetype i = 0; i + 1 < parts.size(); ++i) parts[i] = modifiers.value(parts[i]);
+  return parts.join('-');
+}
+
+bool projectShortcuts(QDomDocument& doc, QList<Output>& outputs) {
+  const auto profile = HoloNight::Config::readShortcuts();
+  if (!profile) {
+    outputs.append({"labwc/shortcuts", "error", "live", "Invalid or unreadable shortcuts.toml"});
+    return false;
+  }
+  if (!profile.value->enabled) return true;
+  QList<KeyboardShortcuts::Binding> bindings;
+  for (const auto& [id, combos] : profile.value->bindings) {
+    const auto action = QString::fromStdString(id);
+    if (combos.empty()) bindings.append({action, {}, false});
+    for (const auto& combo : combos) {
+      bindings.append({action, QString::fromStdString(combo), profile.value->approved.contains(combo)});
+    }
+  }
+  const auto session = qEnvironmentVariable("HOLONIGHT_LABWC_VARIANT") == "desktop" ? "desktop" : "labwc";
+  const auto projection = KeyboardShortcuts::render(session, bindings, {});
+  for (const auto& [combo, conflict] : projection.conflicts.asKeyValueRange()) {
+    outputs.append({"labwc/shortcuts/" + combo, "conflict", "live", conflict});
+  }
+  auto keyboard = managedKeyboard(doc);
+  for (const auto& [combo, id] : projection.effective.asKeyValueRange()) {
+    auto keybind = doc.createElement("keybind");
+    keybind.setAttribute("key", labwcKey(combo));
+    keyboard.appendChild(keybind);
+    if (id.isEmpty()) continue;
+    const auto attributes = KeyboardShortcuts::labwcAction(id);
+    if (!attributes.contains("name")) {
+      outputs.append({"labwc/shortcuts", "error", "live", "No labwc mapping for " + id});
+      return false;
+    }
+    auto action = doc.createElement("action");
+    for (const auto& [name, value] : attributes.asKeyValueRange()) action.setAttribute(name, value);
+    keybind.appendChild(action);
+  }
+  return true;
+}
 
 struct ManagedLabwc {
   QString xml;
   bool holoNight = false;
 };
 
-std::optional<ManagedLabwc> renderLabwc(const Holonight::ResolvedAppearance& appearance,
-                                       const QJsonObject& entries, QList<Output>& outputs) {
+std::optional<ManagedLabwc> renderLabwc(const Holonight::ResolvedAppearance& appearance, const QJsonObject& entries,
+                                        QList<Output>& outputs) {
   const auto source = labwcDirectory() + "/rc.xml";
   const QFileInfo target(effectiveLabwcPath());
   const QFileInfo parent(target.absolutePath());
   const auto runtime = QFileInfo(qEnvironmentVariable("XDG_RUNTIME_DIR")).canonicalFilePath();
-  if (runtime.isEmpty() || !target.isAbsolute() || target.fileName() != "rc.xml" || target.isSymLink() ||
+  if ((target.exists() && (!target.isFile() || target.ownerId() != getuid() || !target.isReadable())) ||
+      runtime.isEmpty() || !target.isAbsolute() || target.fileName() != "rc.xml" || target.isSymLink() ||
       !parent.fileName().startsWith("holonight-session-") || parent.isSymLink() ||
       parent.dir().canonicalPath() != runtime || parent.ownerId() != getuid() ||
-      parent.permissions() & (QFile::ReadGroup | QFile::WriteGroup | QFile::ExeGroup |
-                              QFile::ReadOther | QFile::WriteOther | QFile::ExeOther) ||
+      parent.permissions() & (QFile::ReadGroup | QFile::WriteGroup | QFile::ExeGroup | QFile::ReadOther |
+                              QFile::WriteOther | QFile::ExeOther) ||
       parent.canonicalFilePath() == QFileInfo(labwcDirectory()).canonicalFilePath()) {
     outputs.append({"labwc/config", "error", "live", "invalid private session configuration path"});
     return std::nullopt;
@@ -220,6 +285,7 @@ std::optional<ManagedLabwc> renderLabwc(const Holonight::ResolvedAppearance& app
     outputs.append({"labwc/config", "error", "live", "invalid or unreadable " + source});
     return std::nullopt;
   }
+  if (!projectShortcuts(doc, outputs)) return std::nullopt;
   // Only the first matching field was ever written by the standalone adapter.
   for (auto it = entries.begin(); it != entries.end(); ++it) {
     if (!it.key().startsWith("labwc/font/")) continue;
@@ -678,13 +744,14 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
       {.name = "labwc/theme", .status = changed ? "applied" : "unchanged", .mode = "live", .diagnostic = {}});
   return true;
 }
-void reloadLabwc(QList<Output>& outputs) {
+bool reloadLabwc(QList<Output>& outputs) {
   if (!std::ranges::any_of(outputs, [](const Output& output) {
-        return ((output.name == "labwc/native" || output.name == "labwc/config" ||
-                 output.name == "labwc/theme" || output.name == "labwc/titlebar") && output.status == "applied") ||
+        return ((output.name == "labwc/native" || output.name == "labwc/config" || output.name == "labwc/theme" ||
+                 output.name == "labwc/titlebar") &&
+                output.status == "applied") ||
                (output.name.startsWith("labwc/") && output.status == "restored");
       })) {
-    return;
+    return true;
   }
   auto unavailable = [&outputs](const QString& reason) {
     outputs.append({
@@ -696,12 +763,12 @@ void reloadLabwc(QList<Output>& outputs) {
                            : "generated assets remain valid; live compositor reload unavailable: ") +
                       reason,
     });
+    return false;
   };
   bool valid = false;
   const auto pid = qEnvironmentVariable("LABWC_PID").toLongLong(&valid);
   if (!valid || pid <= 1 || pid > std::numeric_limits<pid_t>::max()) {
-    unavailable("LABWC_PID missing or invalid");
-    return;
+    return unavailable("LABWC_PID missing or invalid");
   }
 
   constexpr auto unit = "wayland-wm@labwc.service";
@@ -730,26 +797,25 @@ void reloadLabwc(QList<Output>& outputs) {
                        qEnvironmentVariableIsSet("HOLONIGHT_SESSION_RUN_DIR");
   if (active && ownsPid) {
     if (!systemctl({"--user", "reload", unit})) {
-      unavailable("wayland-wm@labwc.service reload failed");
+      return unavailable("wayland-wm@labwc.service reload failed");
     }
-    return;
+    return true;
   }
   if (managed) {
-    unavailable(active ? "wayland-wm@labwc.service MainPID does not match LABWC_PID"
-                       : "wayland-wm@labwc.service is missing or inactive");
-    return;
+    return unavailable(active ? "wayland-wm@labwc.service MainPID does not match LABWC_PID"
+                              : "wayland-wm@labwc.service is missing or inactive");
   }
 
   // Standalone labwc supplies LABWC_PID to its session children.
   const QString proc = "/proc/" + QString::number(pid);
   if (QFileInfo(proc).ownerId() != static_cast<uint>(getuid()) ||
       QFileInfo(QFile::symLinkTarget(proc + "/exe")).fileName() != "labwc") {
-    unavailable("LABWC_PID is not an owned labwc process");
-    return;
+    return unavailable("LABWC_PID is not an owned labwc process");
   }
   if (::kill(static_cast<pid_t>(pid), SIGHUP) != 0) {
-    unavailable("standalone labwc reload failed");
+    return unavailable("standalone labwc reload failed");
   }
+  return true;
 }
 
 bool validTitlebarLayout(const QString& layout) {

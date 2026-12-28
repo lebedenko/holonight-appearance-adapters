@@ -35,6 +35,7 @@ target_link_libraries(holonight_gtk4_palette PRIVATE holonight_gtk_palette_commo
 
 find_package(HolonightQt CONFIG REQUIRED)
 find_package(HoloNightConfig CONFIG REQUIRED)
+find_package(HoloNightSystemServices CONFIG REQUIRED COMPONENTS Compositor)
 find_package(Qt6 6.11 REQUIRED COMPONENTS Core Gui Xml)
 option(BUILD_KCONFIG "Build KDE configuration integration" ON)
 if(BUILD_KCONFIG)
@@ -63,7 +64,8 @@ install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/labwc-fallback/" DESTINATION "${C
 install(FILES docs/labwc-theme.xml docs/labwc-theme.md DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/${PROJECT_NAME}")
 add_executable(holonight-appearance-adapter src/adapter_main.cpp)
 target_link_libraries(holonight-appearance-adapter PRIVATE holonight_appearance_consumer
-  holonight_appearance_qt_bridge HolonightQt::Appearance HoloNight::Config PkgConfig::GIO Qt6::Core Qt6::Xml holonight_labwc_theme)
+  holonight_appearance_qt_bridge HolonightQt::Appearance HoloNight::Config HoloNightSystem::Compositor
+  PkgConfig::GIO Qt6::Core Qt6::Xml holonight_labwc_theme)
 if(BUILD_KCONFIG)
   target_link_libraries(holonight-appearance-adapter PRIVATE KF6::ConfigCore KF6::ConfigGui Qt6::Gui)
   target_compile_definitions(holonight-appearance-adapter PRIVATE HOLONIGHT_HAVE_KCONFIG=1)

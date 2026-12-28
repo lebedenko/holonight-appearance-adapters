@@ -14,6 +14,9 @@ non-binding children, mouse configuration and rules. Insert one `<default/>`
 followed by the effective overrides from System Services. An actionless
 `<keybind>` clears a default after labwc replaces earlier duplicates. This
 ordering prevents labwc from restoring implicit defaults for an empty set.
+The managed W-Return override executes `holonight-shortcut terminal` in
+place of the inherited `lab-sensible-terminal`. Reassignment and disablement
+clear that inherited key even when no other override uses it.
 Leave layout-dependent matching off so labwc uses its physical key lookup.
 
 The adapter creates action attributes with Qt XML APIs. User commands and

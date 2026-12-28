@@ -44,11 +44,15 @@ def verify(adapter, binary, variant, helper, root):
     apps = root / '.local/share/applications'
     apps.mkdir(parents=True)
     (apps / 'probe.desktop').write_text('[Desktop Entry]\nType=Application\nName=Probe\nExec=log-event application\n')
+    for name in ('first', 'second'):
+        (apps / f'{name}.desktop').write_text(
+            f'[Desktop Entry]\nType=Application\nName=Terminal\nExec=log-event {name} --flag\n')
     keys = """version=1
 enabled=true
 approved=[]
 actions=[
  {id="custom.test",name="Test",argv=["log-event","literal $HOME"],keys=["Super+j","Super+k"]},
+ {id="app.terminal",keys=["Super+t"]},
  {id="app.probe",desktop="probe.desktop",keys=["Super+u"]}
 ]
 """
@@ -80,6 +84,10 @@ esac
         press('j', 'literal $HOME')
         press('k', 'literal $HOME')
         press('u', 'application')
+        for name in ('first', 'first', 'second'):
+            (root / 'config/mimeapps.list').write_text(
+                f'[Default Applications]\napplication/x-terminal-emulator={name}.desktop;\n')
+            press('t', f'{name} --flag')
         profile.write_text(keys.replace('enabled=true', 'enabled=false'))
         (session / 'finalized').touch()
         subprocess.run([helper, 'apply', variant], env=env, check=True, timeout=20)

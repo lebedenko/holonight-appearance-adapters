@@ -549,7 +549,9 @@ actions = [
         assert doc.find('windowRules') is not None and doc.find('desktops') is not None
         assert len(doc.findall('keyboard/default')) == 1
         keys = {item.get('key'): item.find('action') for item in doc.findall('keyboard/keybind')}
-        assert keys['A-F4'] is None and 'W-p' not in keys and 'W-Return' not in keys
+        assert keys['A-F4'] is None and 'W-p' not in keys
+        assert len(doc.findall('keyboard/keybind[@key="W-Return"]')) == 1
+        assert keys['W-Return'].get('command') == 'holonight-shortcut terminal'
         for key in ('W-a', 'C-S-F10'):
             assert keys[key].get('name') == 'ToggleFullscreen'
         assert keys['F11'].get('command') == 'holonight-shortcut dispatch custom.test'
@@ -557,6 +559,16 @@ actions = [
         assert run('status', environment=session)['labwc/config']['status'] == 'unchanged'
         assert run('labwc-render', environment=session)['labwc/config']['status'] == 'unchanged'
         assert rc.read_text() == personal
+        for combos, expected in [('[]', []), ('["Super+t", "Ctrl+t"]', ['C-t', 'W-t'])]:
+            profile.write_text(shortcuts.replace('id="shell.launcher", keys=["Super+Return"]',
+                                                 'id="app.terminal", keys=' + combos))
+            run('labwc-render', environment=session)
+            keyboard = ET.parse(effective).find('keyboard')
+            assert keyboard.find('keybind[@key="W-Return"]') is not None
+            assert keyboard.find('keybind[@key="W-Return"]/action') is None
+            assert [item.get('key') for item in keyboard.findall('keybind')
+                    if item.find('action[@command="holonight-shortcut terminal"]') is not None] == expected
+        profile.write_text(shortcuts)
     # A layout switcher has priority, including over an explicitly approved key.
     profile.write_text(shortcuts.replace('Super+a', 'Super+space'))
     layout = profile.with_name('keyboard.ini')
@@ -578,7 +590,8 @@ actions = [
         assert effective.read_bytes() == previous
     run('labwc-render', strict, environment=live)
     doc = ET.parse(effective)
-    assert doc.find('keyboard/default') is not None and not doc.findall('keyboard/keybind')
+    assert doc.find('keyboard/default') is not None and len(doc.findall('keyboard/keybind')) == 1
+    assert doc.find('keyboard/keybind[@key="W-Return"]/action').get('command') == 'holonight-shortcut terminal'
     profile.write_text(shortcuts.replace('enabled = true', 'enabled = false'))
     run('labwc-render', strict, environment=live)
     assert ET.parse(effective).find('keyboard/keybind/action').get('command') == 'personal'

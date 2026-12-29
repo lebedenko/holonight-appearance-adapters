@@ -5,6 +5,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QTemporaryDir>
 
 #include <algorithm>
 
@@ -74,7 +75,9 @@ bool recoverLabwc() {
 bool stageLabwcFiles(const QString& directory, const QMap<QString, QByteArray>& files, const QString& stagePath) {
   const auto existing = QDir(directory).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
   for (const auto& file : existing) {
-    if (!file.isFile() || file.isSymLink() || !QFile::copy(file.filePath(), stagePath + '/' + file.fileName())) {
+    if (!file.isFile() || file.isSymLink()) return false;
+    if (files.contains(file.fileName())) continue;
+    if (!QFile::copy(file.filePath(), stagePath + '/' + file.fileName())) {
       return false;
     }
   }
@@ -86,25 +89,36 @@ bool stageLabwcFiles(const QString& directory, const QMap<QString, QByteArray>& 
   return true;
 }
 bool commitLabwcFiles(const QString& directory, const QList<Undo>& planned, QList<Undo>& undo,
-                      const QJsonObject& before, const QJsonObject& intended, QTemporaryDir& stage) {
-  const QString backup = stage.path() + "-previous";
+                      const QJsonObject& before, const QJsonObject& intended, const QMap<QString, QByteArray>& files) {
+  std::optional<QTemporaryDir> stage;
+  QString backup;
+  if (std::ranges::any_of(planned, [](const Undo& item) { return item.kind == Undo::Kind::File; })) {
+    const auto parent = QFileInfo(directory).absolutePath();
+    if (!QDir().mkpath(parent)) return false;
+    stage.emplace(parent + "/.holonight-stage-XXXXXX");
+    if (!stage->isValid() || !stageLabwcFiles(directory, files, stage->path())) return false;
+    backup = stage->path() + "-previous";
+  }
+
   if (!writeJsonObject(labwcRecoveryPath(), {
                                                 {"entries", intended},
                                                 {"before", before},
                                                 {"directory", directory},
                                                 {"backup", backup},
-                                                {"stage", stage.path()},
+                                                {"stage", stage ? stage->path() : QString{}},
                                             })) {
     return false;
   }
-  stage.setAutoRemove(false);
-  const bool exists = QDir(directory).exists();
-  if (exists && !QDir().rename(directory, backup)) {
-    return false;
-  }
-  if (!QDir().rename(stage.path(), directory)) {
-    if (exists && !QDir().rename(backup, directory)) return false;
-    return false;
+  if (stage) {
+    stage->setAutoRemove(false);
+    const bool exists = QDir(directory).exists();
+    if (exists && !QDir().rename(directory, backup)) {
+      return false;
+    }
+    if (!QDir().rename(stage->path(), directory)) {
+      if (exists && !QDir().rename(backup, directory)) return false;
+      return false;
+    }
   }
   for (const auto& item : planned) {
     if (item.kind == Undo::Kind::File) undo.append(item);

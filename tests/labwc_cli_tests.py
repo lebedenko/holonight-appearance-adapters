@@ -233,9 +233,11 @@ esac
         results = list(executor.map(lambda _: run(), range(4)))
     assert sum(x['labwc/theme']['status'] == 'applied' for x in results) == 1
     # Successive font changes compare current output to the last write, not the new request.
+    asset_inode = theme.stat().st_ino
     for family, points, pixels in [('DejaVu Sans', 14, '19'), ('Inter', 12, '16')]:
         appearance.write_text(fixture.replace('ui_size = 12', f'ui_size = {points}').replace('ui_family = "Inter"', f'ui_family = "{family}"'))
         assert run()['labwc/theme']['status'] == 'applied'
+        assert theme.stat().st_ino == asset_inode
         doc = ET.fromstring(rc.read_text())
         assert doc.find('./theme/font[@place="ActiveWindow"]/name').text == family
         assert doc.find('./theme/font[@place="ActiveWindow"]/size').text == pixels

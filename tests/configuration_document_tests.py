@@ -203,3 +203,18 @@ with tempfile.TemporaryDirectory() as temporary:
     assert json.loads((backup / 'gsettings.json').read_text())[schema + '/icon-theme'] == quoted
     presence = json.loads((backup / 'gsettings-presence.json').read_text())
     assert presence[schema + '/icon-theme'] and not presence[schema + '/font-name']
+
+    # A second replacement still takes a backup, without staging unchanged assets.
+    assets = theme.parent
+    identity = assets.stat().st_ino, theme.stat().st_mtime_ns
+    renames.write_text('')
+    traced = dict(env, LD_PRELOAD=interposer, CA_TEST_RENAMES=str(renames))
+    stamp = state.stat().st_mtime_ns
+    run(environment=traced)
+    assert state.stat().st_mtime_ns == stamp and not renames.read_text()
+    replacement = subprocess.run([adapter, 'apply', '--appearance', str(appearance), '--policy', 'replace', '--json'],
+                                 env=traced, capture_output=True, text=True, check=True)
+    second_backup = Path(json.loads(replacement.stdout)['backup_location'])
+    assert second_backup != backup and (second_backup / 'manifest.json').is_file()
+    assert '.holonight-stage-' not in renames.read_text()
+    assert identity == (assets.stat().st_ino, theme.stat().st_mtime_ns)

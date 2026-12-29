@@ -225,7 +225,7 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
   if (options.replace()) {
     state["backup_location"] = context.backup_location;
   }
-  if ((!render || state != *state_document) && !writeJsonObject(statePath(), state)) {
+  if (state != *state_document && !writeJsonObject(statePath(), state)) {
     outputs.append({
         .name = QStringLiteral("state"),
         .status = QStringLiteral("error"),
@@ -234,7 +234,7 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
     });
     return transaction.abort();
   }
-  transaction.published = !render || state != *state_document;
+  transaction.published = state != *state_document;
   if (!canonicalCurrent(appearance, input)) {
     return transaction.sourceChanged();
   }
@@ -591,7 +591,7 @@ int revert(const AdapterOptions& options) {
       {QStringLiteral("entries"), remaining},
       {QStringLiteral("backup_location"), state->value("backup_location")},
   };
-  if (!writeJsonObject(statePath(), updated)) {
+  if (updated != *state && !writeJsonObject(statePath(), updated)) {
     outputs.append({"state", "error", "live", "failed to save remaining ownership"});
     return transaction.abort();
   }

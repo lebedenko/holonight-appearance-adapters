@@ -34,7 +34,8 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
   }
   const QByteArray wire =
       Holonight::Adapters::serializeSemanticAppearance(Holonight::resolveSemanticAppearance(resolved.value.value()));
-  const auto parsed = Holonight::Adapters::parseSemanticAppearance(wire.toStdString());
+  auto parsed = Holonight::Adapters::parseSemanticAppearance(
+      std::string_view(wire.constData(), static_cast<std::size_t>(wire.size())));
   if (!parsed) {
     return std::unexpected(QStringLiteral("semantic appearance v1 validation failed"));
   }
@@ -42,10 +43,37 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
   if (!canonicalCurrent(path, input)) {
     return std::unexpected(QStringLiteral("canonical appearance changed while loading"));
   }
-  return LoadedAppearance{*parsed.value, std::move(input)};
+  return LoadedAppearance{.snapshot = std::move(*parsed.value), .input = std::move(input)};
+}
+
+ReadResult currentForUndo(DesktopSettings& settings, const Undo& item) {
+  switch (item.kind) {
+    case Undo::Kind::Gtk:
+      return settings.gtk(item.target).value(item.key);
+    case Undo::Kind::Kde:
+      return settings.kde(item.target).value(item.key);
+    case Undo::Kind::GSettings:
+      return settings.gsettings.read(item.target);
+    case Undo::Kind::File:
+      return readText(item.target);
+    case Undo::Kind::LabwcOverride:
+    case Undo::Kind::LabwcFont:
+      return labwcCurrent({
+          {"kind", item.kind == Undo::Kind::LabwcOverride ? "labwc-override" : "labwc-font"},
+          {"target", item.target},
+          {"key", item.key},
+      });
+  }
+  return std::unexpected(ReadError::InvalidFormat);
 }
 
 [[nodiscard]] bool restoreOne(DesktopSettings& settings, const Undo& item) {
+  if (item.written) {
+    const auto current = currentForUndo(settings, item);
+    if (!current || *current != item.written) {
+      return false;
+    }
+  }
   switch (item.kind) {
     case Undo::Kind::File:
       return setFileValue(item.target, item.value);
@@ -66,41 +94,56 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
 
 [[nodiscard]] QList<Undo> flushSettings(DesktopSettings& settings, const QList<Undo>& undo) {
   QList<Undo> failed;
-  for (auto& [path, doc] : settings.configs) {
-    if (!doc.commit(path)) {
-      for (const auto& item : undo)
-        if (item.kind == Undo::Kind::Kde && item.target == path && doc.changes.contains(item.key)) failed.append(item);
+  auto flush = [&](auto& documents, Undo::Kind kind) {
+    for (auto& [path, doc] : documents) {
+      if (doc.commit(path)) {
+        continue;
+      }
+      for (const auto& item : undo) {
+        if (item.kind == kind && item.target == path && doc.changes.contains(item.key)) {
+          failed.append(item);
+        }
+      }
     }
-  }
-  for (const auto& [path, doc] : settings.documents) {
-    if (!doc.commit(path)) {
-      for (const auto& item : undo)
-        if (item.kind == Undo::Kind::Gtk && item.target == path) failed.append(item);
-    }
-  }
+  };
+  flush(settings.configs, Undo::Kind::Kde);
+  flush(settings.documents, Undo::Kind::Gtk);
   const auto failures = settings.gsettings.commit();
-  for (const auto& item : undo)
-    if (item.kind == Undo::Kind::GSettings && failures.contains(item.target)) failed.append(item);
+  for (const auto& item : undo) {
+    if (item.kind == Undo::Kind::GSettings && failures.contains(item.target)) {
+      failed.append(item);
+    }
+  }
   return failed;
 }
 
 [[nodiscard]] QList<Undo> restoreUndo(const QList<Undo>& undo) {
-  DesktopSettings settings;
   QList<Undo> failed;
-  for (const auto& item : std::views::reverse(undo)) {
-    if (!restoreOne(settings, item)) failed.append(item);
+  // Reverse the committed batches as well as the mutations within each batch.
+  auto remaining = undo.size();
+  while (remaining > 0) {
+    DesktopSettings settings;
+    const auto& last = undo.at(remaining - 1);
+    const auto end = remaining;
+    while (remaining > 0 && undo.at(remaining - 1).kind == last.kind &&
+           (last.kind == Undo::Kind::GSettings || undo.at(remaining - 1).target == last.target)) {
+      const auto& item = undo.at(--remaining);
+      if (!restoreOne(settings, item)) {
+        failed.append(item);
+      }
+    }
+    failed.append(flushSettings(settings, undo.sliced(remaining, end - remaining)));
   }
-  failed.append(flushSettings(settings, undo));
   return failed;
 }
 
 struct Transaction {
-  const AdapterOptions& options;
-  const QString& operation;
-  const QJsonObject& previous;
-  const QJsonObject& pending;
-  QList<Output>& outputs;
-  QList<Undo> undo{};
+  AdapterOptions options;
+  QString operation;
+  QJsonObject previous;
+  QJsonObject pending;
+  QList<Output> outputs;
+  QList<Undo> undo;
   bool existed = QFileInfo::exists(statePath());
   bool published = false;
 
@@ -108,7 +151,18 @@ struct Transaction {
     const auto failed = restoreUndo(undo);
     auto retry = previous["entries"].toObject();
     for (const auto& item : failed) {
-      outputs.append({"rollback/" + item.target + "/" + item.key, "error", "live", "failed to restore previous value"});
+      outputs.append({
+          .name = "rollback/" + item.target + "/" + item.key,
+          .status = "error",
+          .mode = "live",
+          .diagnostic = "failed to restore previous value",
+      });
+      // The labwc journal already holds both sides of this change. Keeping
+      // the old ownership lets recovery restore the correct baseline.
+      if (item.kind == Undo::Kind::File || item.kind == Undo::Kind::LabwcFont ||
+          item.kind == Undo::Kind::LabwcOverride) {
+        continue;
+      }
       for (auto it = pending.begin(); it != pending.end(); ++it) {
         auto entry = it.value().toObject();
         if (entry["target"].toString() == item.target && entry["key"].toString() == item.key) {
@@ -126,29 +180,69 @@ struct Transaction {
     const bool saved = state != previous ? writeJsonObject(statePath(), state)
                                          : !published || (existed ? writeJsonObject(statePath(), previous)
                                                                   : QFile::remove(statePath()));
-    if (!saved) outputs.append({"state", "error", "live", "failed to persist rollback ownership"});
+    if (!saved) {
+      outputs.append(
+          {.name = "state", .status = "error", .mode = "live", .diagnostic = "failed to persist rollback ownership"});
+    }
     bool complete = failed.isEmpty() && saved;
     if (complete && !finishLabwcRecovery()) {
-      outputs.append({"labwc/recovery", "error", "live", "rollback cleanup incomplete; journal retained"});
+      outputs.append({
+          .name = "labwc/recovery",
+          .status = "error",
+          .mode = "live",
+          .diagnostic = "rollback cleanup incomplete; journal retained",
+      });
       complete = false;
     }
-    if (reload)
-      outputs.append({"labwc/rollback", complete ? "restored" : "error", "live",
-                      complete ? "Reload failed. Restored the previous projection."
-                               : "Reload failed and rollback is incomplete."});
+    if (reload) {
+      outputs.append({
+          .name = "labwc/rollback",
+          .status = complete ? "restored" : "error",
+          .mode = "live",
+          .diagnostic = complete ? "Reload failed. Restored the previous projection."
+                                 : "Reload failed and rollback is incomplete.",
+      });
+    }
     return respond(options, operation, outputs, true);
   }
   [[nodiscard]] int sourceChanged() {
-    outputs.append(
-        {"canonical", "error", "live", "appearance changed during application; the external document was preserved"});
+    outputs.append({
+        .name = "canonical",
+        .status = "error",
+        .mode = "live",
+        .diagnostic = "appearance changed during application; the external document was preserved",
+    });
     return abort();
   }
 };
 
+bool reloadProjection(const AdapterOptions& options, bool render, const QList<Undo>& undo, QList<Output>& outputs) {
+  if (render && (options.require_reload || options.reload_native)) {
+    outputs.append({
+        .name = "labwc/native",
+        .status = "applied",
+        .mode = "live",
+        .diagnostic = {},
+    });
+    return reloadLabwc(outputs) || !options.require_reload;
+  }
+  if ((!render || qEnvironmentVariableIsSet("LABWC_PID")) && std::ranges::any_of(undo, [](const Undo& item) {
+        return item.kind == Undo::Kind::File || item.kind == Undo::Kind::LabwcFont ||
+               item.kind == Undo::Kind::LabwcOverride;
+      })) {
+    reloadLabwc(outputs);
+  }
+  return true;
+}
+
 int apply(const AdapterOptions& options, const QString& appearance, const QString& operation) {
   const bool render = operation == "labwc-render";
-  if (render && (!managedLabwc() || effectiveLabwcPath() == "native"))
-    return respond(options, operation, {{"labwc/config", "error", "live", "managed session path required"}}, true);
+  if (render && (!managedLabwc() || effectiveLabwcPath() == "native")) {
+    return respond(
+        options, operation,
+        {{.name = "labwc/config", .status = "error", .mode = "live", .diagnostic = "managed session path required"}},
+        true);
+  }
   const auto snapshot = loadSnapshot(appearance);
   if (!snapshot) {
     return respond(options, operation,
@@ -164,7 +258,7 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
   }
   const auto& input = snapshot->input;
   const Tier1Projection projection = Holonight::Adapters::projectTier1(snapshot->snapshot);
-  const auto state_document = readJsonObject(statePath());
+  const auto& state_document = options.ownership;
   if (!state_document) {
     return respond(options, operation,
                    {
@@ -179,33 +273,33 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
   }
 
   QJsonObject state = *state_document;
-  QJsonObject entries = state.value(QStringLiteral("entries")).toObject();
-  QList<Output> outputs;
+
   GSettingsBackend backend;
   auto context = options;
   if (options.replace()) {
     const auto backup = prepareReplacementBackup(backend, options, projection, input);
-    if (!backup) return backup.error();
+    if (!backup) {
+      return respond(options, operation, {backup.error()}, true);
+    }
     context.backup_location = *backup;
   }
-  Transaction transaction{context, operation, *state_document, entries, outputs};
+  Transaction transaction{
+      .options = context,
+      .operation = operation,
+      .previous = *state_document,
+      .pending = state["entries"].toObject(),
+  };
+  auto& outputs = transaction.outputs;
   auto& undo = transaction.undo;
-  for (auto it = entries.begin(); it != entries.end();) {
-    if (!it.value().isObject() || it.value().toObject().isEmpty()) {
-      it = entries.erase(it);
-    } else {
-      ++it;
+  auto& entries = transaction.pending;
+  for (const auto& name : entries.keys()) {
+    if (entries.value(name).isNull()) {
+      entries.remove(name);
     }
   }
-  if (!render && !applyGSettings(backend, options, projection, entries, outputs, undo)) {
-    return transaction.abort();
-  }
-
-  if (!render && !applyGtkSettings(options, projection, entries, outputs, undo)) {
-    return transaction.abort();
-  }
-
-  if (!render && !applyKdeSettings(options, snapshot->snapshot, entries, outputs, undo)) {
+  if (!render && (!applyGSettings(backend, options, projection, entries, outputs, undo) ||
+                  !applyGtkSettings(options, projection, entries, outputs, undo) ||
+                  !applyKdeSettings(options, snapshot->snapshot, entries, outputs, undo))) {
     return transaction.abort();
   }
   if (!applyLabwc(options, input.appearance, entries, outputs, undo)) {
@@ -238,24 +332,24 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
   if (!canonicalCurrent(appearance, input)) {
     return transaction.sourceChanged();
   }
-  const bool requireReload = render && options.require_reload;
-  bool reloaded = false;
-  if (requireReload || (render && options.reload_native)) {
-    outputs.append({"labwc/native", "applied", "live", {}});
-    reloaded = reloadLabwc(outputs);
-  } else if (std::ranges::any_of(undo, [](const Undo& item) {
-               return item.kind == Undo::Kind::File || item.kind == Undo::Kind::LabwcFont ||
-                      item.kind == Undo::Kind::LabwcOverride;
-             })) {
-    if (!render || qEnvironmentVariableIsSet("LABWC_PID")) reloadLabwc(outputs);
+  if (!reloadProjection(options, render, undo, outputs)) {
+    return transaction.abort(true);
   }
-  if (requireReload && !reloaded) return transaction.abort(true);
-  if (!canonicalCurrent(appearance, input)) return transaction.sourceChanged();
+  if (!canonicalCurrent(appearance, input)) {
+    return transaction.sourceChanged();
+  }
   if (!finishLabwcRecovery()) {
-    outputs.append({"labwc/recovery", "error", "live", "cleanup incomplete; journal retained"});
+    outputs.append({
+        .name = "labwc/recovery",
+        .status = "error",
+        .mode = "live",
+        .diagnostic = "cleanup incomplete; journal retained",
+    });
     return respond(context, operation, outputs, true);
   }
-  if (render) return respond(context, operation, outputs);
+  if (render) {
+    return respond(context, operation, outputs);
+  }
   outputs.append({
       .name = QStringLiteral("portal"),
       .status = QStringLiteral("delegated"),
@@ -284,36 +378,40 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
 }
 
 ReadResult entryCurrent(DesktopSettings& settings, const QJsonObject& entry, bool* present = nullptr) {
-  const QString kind = entry.value(QStringLiteral("kind")).toString();
+  const auto kind = undoKind(entry["kind"].toString());
   const QString target = entry.value(QStringLiteral("target")).toString();
   const QString key = entry.value(QStringLiteral("key")).toString();
-  if (kind.startsWith("labwc-")) {
+  if (kind == Undo::Kind::File || kind == Undo::Kind::LabwcFont || kind == Undo::Kind::LabwcOverride) {
     return labwcCurrent(entry);
   }
-  if (kind == QStringLiteral("gtk")) {
+  if (kind == Undo::Kind::Gtk) {
     return settings.gtk(target).value(key);
   }
-  if (kind == QStringLiteral("kde")) {
+  if (kind == Undo::Kind::Kde) {
     return settings.kde(target).value(key);
+  }
+  if (kind != Undo::Kind::GSettings) {
+    return std::unexpected(ReadError::InvalidFormat);
   }
   return settings.gsettings.read(target, present);
 }
 
 bool setEntryValue(DesktopSettings& settings, const QJsonObject& entry, const std::optional<QString>& value) {
-  const QString kind = entry.value(QStringLiteral("kind")).toString();
+  const auto kind = undoKind(entry["kind"].toString());
   const QString target = entry.value(QStringLiteral("target")).toString();
   const QString key = entry.value(QStringLiteral("key")).toString();
-  if (kind.startsWith("labwc-")) {
+  if (kind == Undo::Kind::File || kind == Undo::Kind::LabwcFont || kind == Undo::Kind::LabwcOverride) {
     return labwcSet(entry, value);
   }
-  if (kind == QStringLiteral("gtk")) {
+  if (kind == Undo::Kind::Gtk) {
     settings.gtk(target).changes[key] = value;
     return true;
   }
-  if (kind == QStringLiteral("kde")) {
+  if (kind == Undo::Kind::Kde) {
     return settings.kde(target).stage(key, value);
   }
-  return settings.gsettings.stage(target, entry["original_user_set"].toBool(true) ? value : std::nullopt);
+  return kind == Undo::Kind::GSettings &&
+         settings.gsettings.stage(target, entry["original_user_set"].toBool(true) ? value : std::nullopt);
 }
 
 QString statusDiagnostic(bool disabled, bool redirected, bool stale, bool available) {
@@ -351,10 +449,11 @@ std::map<QString, QString> expectedProjection(const Snapshot& snapshot) {
 }
 
 QMap<QString, QByteArray> labwcStatusFiles(const AdapterOptions& options, const QJsonObject& state,
-                                           const std::optional<QString>& appearance,
+                                           const Holonight::ResolvedAppearance* appearance,
                                            std::map<QString, QString>& expected) {
   QMap<QString, QByteArray> labwcFiles;
-  const auto labwcValues = appearance ? labwcExpected(options, *appearance, &labwcFiles) : QMap<QString, QString>{};
+  const auto labwcValues =
+      appearance != nullptr ? labwcExpected(options, *appearance, &labwcFiles) : QMap<QString, QString>{};
   for (auto it = labwcValues.begin(); it != labwcValues.end(); ++it) {
     expected[it.key()] = it.value();
   }
@@ -388,20 +487,32 @@ Output statusEntry(DesktopSettings& settings, const AdapterOptions& options, con
       (snapshot && expected.contains(name) && expected.at(name) != entry.value(QStringLiteral("last")).toString());
   return {
       .name = name,
-      .status = !stale && current == std::optional<QString>(entry.value(QStringLiteral("last")).toString())
-                    ? QStringLiteral("applied")
-                    : QStringLiteral("conflict"),
+      .status = !stale && current == entry.value(QStringLiteral("last")).toString() ? QStringLiteral("applied")
+                                                                                    : QStringLiteral("conflict"),
       .mode = mode,
-      .diagnostic =
-          kind.startsWith("labwc-") && current != std::optional<QString>(entry.value(QStringLiteral("last")).toString())
-              ? QStringLiteral("Labwc ownership conflict: field %1 at %2; expected last-written value "
-                               "[%3], actual [%4]. Whole labwc update will be skipped until reconciled.")
-                    .arg(name.mid(11), entry["target"].toString(), entry["last"].toString(),
-                         current.value_or(QStringLiteral("<missing>")))
-              : statusDiagnostic(disabled, redirected, stale, current.has_value()),
+      .diagnostic = kind.startsWith("labwc-") && current != entry.value(QStringLiteral("last")).toString()
+                        ? QStringLiteral("Labwc ownership conflict: field %1 at %2; expected last-written value "
+                                         "[%3], actual [%4]. Whole labwc update will be skipped until reconciled.")
+                              .arg(name.mid(11), entry["target"].toString(), entry["last"].toString(),
+                                   current.value_or(QStringLiteral("<missing>")))
+                        : statusDiagnostic(disabled, redirected, stale, current.has_value()),
   };
 }
 
+void appendStatus(const AdapterOptions& options, const QJsonObject& entries, bool selected,
+                  const std::optional<Snapshot>& snapshot, const std::map<QString, QString>& expected,
+                  QList<Output>& outputs) {
+  DesktopSettings settings;
+
+  for (auto iterator = entries.begin(); iterator != entries.end(); ++iterator) {
+    const QJsonObject entry = iterator.value().toObject();
+    if (entry.isEmpty() ||
+        (managedLabwc() && iterator.key().startsWith("labwc/") && (!selected || entry["kind"] != "labwc-file"))) {
+      continue;
+    }
+    outputs.append(statusEntry(settings, options, iterator.key(), entry, selected, snapshot, expected));
+  }
+}
 int status(const AdapterOptions& options, const std::optional<QString>& appearance) {
   CanonicalInput input;
   std::optional<Snapshot> snapshot;
@@ -423,7 +534,7 @@ int status(const AdapterOptions& options, const std::optional<QString>& appearan
     input = std::move(loaded->input);
   }
   auto expected = snapshot ? expectedProjection(*snapshot) : std::map<QString, QString>{};
-  const auto state = readJsonObject(statePath());
+  const auto& state = options.ownership;
   if (!state) {
     return respond(options, QStringLiteral("status"),
                    {
@@ -442,13 +553,19 @@ int status(const AdapterOptions& options, const std::optional<QString>& appearan
     selected = labwcSelected(options, outputs);
   } else if (effectiveLabwcPath() != "native" && appearance) {
     const auto rendered = renderLabwc(options, input.appearance, state->value("entries").toObject(), outputs);
-    if (!rendered) return respond(options, "status", outputs, true);
-    selected = rendered->holoNight;
+    if (!rendered) {
+      return respond(options, "status", outputs, true);
+    }
+    selected = rendered->holo_night;
     const bool current = fileValue(effectiveLabwcPath()) == rendered->xml;
-    outputs.append({"labwc/config", current ? "unchanged" : "conflict", "live",
-                    current ? "" : "effective configuration needs reconciliation"});
+    outputs.append({
+        .name = "labwc/config",
+        .status = current ? "unchanged" : "conflict",
+        .mode = "live",
+        .diagnostic = current ? "" : "effective configuration needs reconciliation",
+    });
   }
-  auto labwcFiles = labwcStatusFiles(options, *state, appearance, expected);
+  auto labwcFiles = labwcStatusFiles(options, *state, appearance ? &input.appearance : nullptr, expected);
   if (!labwcFiles.isEmpty() && (!managedLabwc() || selected)) {
     labwcOverrides(options, labwcFiles, outputs);
   }
@@ -460,16 +577,7 @@ int status(const AdapterOptions& options, const std::optional<QString>& appearan
         .diagnostic = "synchronized theme has not been applied; installed fallback may be in use",
     });
   }
-  DesktopSettings settings;
-  const QJsonObject entries = state->value(QStringLiteral("entries")).toObject();
-  for (auto iterator = entries.begin(); iterator != entries.end(); ++iterator) {
-    const QJsonObject entry = iterator.value().toObject();
-    if (entry.isEmpty()) {
-      continue;
-    }
-    if (managedLabwc() && iterator.key().startsWith("labwc/") && (!selected || entry["kind"] != "labwc-file")) continue;
-    outputs.append(statusEntry(settings, options, iterator.key(), entry, selected, snapshot, expected));
-  }
+  appendStatus(options, state->value("entries").toObject(), selected, snapshot, expected, outputs);
   if (outputs.isEmpty()) {
     outputs.append({
         .name = QStringLiteral("state"),
@@ -507,7 +615,7 @@ void revertEntry(DesktopSettings& settings, const QString& name, const QJsonObje
 
   const QString mode = kind == QStringLiteral("gtk") || kind == QStringLiteral("kde") ? QStringLiteral("relaunch")
                                                                                       : QStringLiteral("live");
-  if (current != std::optional<QString>(last)) {
+  if (current != last) {
     const auto before = kind == "labwc-override" && current ? fileValue(target) : std::nullopt;
     if (kind == "labwc-override" && !releaseChangedOverride(entry)) {
       remaining[name] = entry;
@@ -515,7 +623,9 @@ void revertEntry(DesktopSettings& settings, const QString& name, const QJsonObje
       return;
     }
 
-    if (before && fileValue(target) != before) undo.append({Undo::Kind::File, target, {}, before});
+    if (before && fileValue(target) != before) {
+      undo.append({.kind = Undo::Kind::File, .target = target, .key = {}, .value = before});
+    }
     outputs.append({
         .name = name,
         .status = kind == "labwc-override" && current ? QStringLiteral("restored") : QStringLiteral("unchanged"),
@@ -548,7 +658,7 @@ void revertEntry(DesktopSettings& settings, const QString& name, const QJsonObje
 }
 
 int revert(const AdapterOptions& options) {
-  const auto state = readJsonObject(statePath());
+  const auto& state = options.ownership;
   if (!state) {
     return respond(options, QStringLiteral("revert"),
                    {
@@ -561,11 +671,16 @@ int revert(const AdapterOptions& options) {
                    },
                    true);
   }
-  QJsonObject remaining;
-  QList<Output> outputs;
+
   const QString operation = "revert";
-  Transaction transaction{options, operation, *state, remaining, outputs};
+  Transaction transaction{
+      .options = options,
+      .operation = operation,
+      .previous = *state,
+  };
+  auto& outputs = transaction.outputs;
   auto& undo = transaction.undo;
+  auto& remaining = transaction.pending;
   DesktopSettings settings;
   const QJsonObject entries = state->value(QStringLiteral("entries")).toObject();
   for (auto iterator = entries.begin(); iterator != entries.end(); ++iterator) {
@@ -586,13 +701,27 @@ int revert(const AdapterOptions& options) {
     }
     undo.removeIf([&failed](const Undo& item) { return item.target == failed.target && item.key == failed.key; });
   }
+  // Labwc writes immediately. The other backends commit in flushSettings order.
+  std::ranges::stable_sort(undo, {}, [](const Undo& item) {
+    switch (item.kind) {
+      case Undo::Kind::GSettings:
+        return 3;
+      case Undo::Kind::Gtk:
+        return 2;
+      case Undo::Kind::Kde:
+        return 1;
+      default:
+        return 0;
+    }
+  });
   QJsonObject updated{
       {QStringLiteral("protocol_version"), kProtocolVersion},
       {QStringLiteral("entries"), remaining},
       {QStringLiteral("backup_location"), state->value("backup_location")},
   };
   if (updated != *state && !writeJsonObject(statePath(), updated)) {
-    outputs.append({"state", "error", "live", "failed to save remaining ownership"});
+    outputs.append(
+        {.name = "state", .status = "error", .mode = "live", .diagnostic = "failed to save remaining ownership"});
     return transaction.abort();
   }
   if (std::ranges::any_of(undo, [](const Undo& item) {

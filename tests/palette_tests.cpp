@@ -4,6 +4,7 @@
 #include <array>
 #include <gtest/gtest.h>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 
@@ -85,4 +86,16 @@ TEST(GtkPalette, MapsTierTwoStatesToTheirExactSemanticRoles) {
     EXPECT_NE(css.find("border-color: @holonight_focus_border"), std::string::npos);
     EXPECT_NE(css.find("border-color: @holonight_destructive_border"), std::string::npos);
   }
+}
+
+TEST(GtkPalette, IgnoresLocaleDecimalSeparator) {
+  struct Comma final : std::numpunct<char> {
+    char do_decimal_point() const override { return ','; }
+  };
+  const auto value = snapshot();
+  const auto expected = Holonight::Adapters::generateGtk4PaletteCss(value);
+  const auto previous = std::locale::global(std::locale(std::locale::classic(), new Comma));
+  const auto localized = Holonight::Adapters::generateGtk4PaletteCss(value);
+  std::locale::global(previous);
+  EXPECT_EQ(expected, localized);
 }

@@ -4,7 +4,7 @@
 namespace Adapter {
 struct ManagedLabwc {
   QString xml;
-  bool holoNight = false;
+  bool holo_night = false;
 };
 
 [[nodiscard]] QString labwcDirectory(const AdapterOptions& options);
@@ -14,8 +14,6 @@ struct ManagedLabwc {
 [[nodiscard]] QString effectiveLabwcPath();
 [[nodiscard]] QMap<QString, QString> labwcExpected(const AdapterOptions& options,
                                                    const Holonight::ResolvedAppearance& resolved,
-                                                   QMap<QString, QByteArray>* filesOut = nullptr);
-[[nodiscard]] QMap<QString, QString> labwcExpected(const AdapterOptions& options, const QString& appearance,
                                                    QMap<QString, QByteArray>* filesOut = nullptr);
 [[nodiscard]] int labwcTitlebar(const AdapterOptions& options, const QStringList& args);
 [[nodiscard]] bool labwcSelected(const AdapterOptions& options, QList<Output>& outputs);

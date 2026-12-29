@@ -218,3 +218,24 @@ with tempfile.TemporaryDirectory() as temporary:
     assert second_backup != backup and (second_backup / 'manifest.json').is_file()
     assert '.holonight-stage-' not in renames.read_text()
     assert identity == (assets.stat().st_ino, theme.stat().st_mtime_ns)
+
+    # A missing schema is retryable even on machines with all production schemas installed.
+    unavailable = 'org.example.not-installed/key'
+    owned = json.loads(state.read_text())
+    owned['entries'][unavailable] = dict(kind='gsettings', target=unavailable, last='managed', original='old')
+    state.write_text(json.dumps(owned))
+    result = run('revert')
+    assert result['degraded'] and all(item['status'] != 'error' for item in result['outputs'])
+    assert list(json.loads(state.read_text())['entries']) == [unavailable]
+
+    run()
+    keyfile_path = root / 'config/glib-2.0/settings/keyfile'
+    valid = keyfile_path.read_bytes()
+    keyfile_path.write_text('[broken')
+    run(success=False)
+    run('revert', success=False)
+    assert keyfile_path.read_text() == '[broken'
+    assert schema + '/font-name' in json.loads(state.read_text())['entries']
+    keyfile_path.write_bytes(valid)
+    run('revert')
+    assert list(json.loads(state.read_text())['entries']) == [unavailable]

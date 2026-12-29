@@ -9,6 +9,8 @@
 namespace Adapter {
 struct SettingsSchema;
 struct GSettingsBackend {
+  bool checked = false;
+  std::optional<ReadError> error;
   std::map<QString, std::shared_ptr<SettingsSchema>> schemas;
   QMap<QString, SettingValue> changes;
   [[nodiscard]] ReadResult read(const QString& target, bool* userSet = nullptr);
@@ -21,12 +23,13 @@ struct GSettingsBackend {
 struct GtkDocument {
   explicit GtkDocument(const QString& path);
   ReadResult source;
-  QFile::Permissions permissions{};
+  QFile::Permissions permissions;
   QStringList lines;
   QMap<QString, qsizetype> positions;
   qsizetype insertion = -1;
   QMap<QString, SettingValue> changes;
   [[nodiscard]] ReadResult value(const QString& key) const;
+  [[nodiscard]] QByteArray serialize() const;
   [[nodiscard]] bool commit(const QString& path) const;
 };
 

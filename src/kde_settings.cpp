@@ -28,11 +28,15 @@ QFont projectedFont(const Snapshot& snapshot, bool fixed) {
 KdeDocument::KdeDocument(const QString& path) {
 #ifdef HOLONIGHT_HAVE_KCONFIG
   source = readText(path);
-  if (!source) return;
+  if (!source) {
+    return;
+  }
   if (*source) {
     for (const auto& raw : (*source)->split('\n')) {
       const auto line = raw.trimmed();
-      if (line.isEmpty() || line.startsWith('#') || line.startsWith(';')) continue;
+      if (line.isEmpty() || line.startsWith('#') || line.startsWith(';')) {
+        continue;
+      }
       if (line.startsWith('[') ? !line.endsWith(']') : !line.contains('=')) {
         source = std::unexpected(ReadError::InvalidFormat);
         return;
@@ -48,14 +52,22 @@ KdeDocument::KdeDocument(const QString& path) {
 
 ReadResult KdeDocument::value(const QString& key) const {
 #ifdef HOLONIGHT_HAVE_KCONFIG
-  if (!source) return source;
+  if (!source) {
+    return source;
+  }
   const KConfigGroup group(config.get(), kdeGroup(key));
   const auto member = kdeMember(key);
-  if (!group.hasKey(member)) return std::nullopt;
-  const auto raw = group.readEntry(member, QString{});
-  if (!kdeFontKey(member)) return raw;
+  if (!group.hasKey(member)) {
+    return std::nullopt;
+  }
+  auto raw = group.readEntry(member, QString{});
+  if (!kdeFontKey(member)) {
+    return raw;
+  }
   QFont font;
-  if (!font.fromString(raw)) return std::unexpected(ReadError::InvalidFormat);
+  if (!font.fromString(raw)) {
+    return std::unexpected(ReadError::InvalidFormat);
+  }
   return group.readEntry(member, QFont{}).toString();
 #else
   Q_UNUSED(key)
@@ -65,11 +77,17 @@ ReadResult KdeDocument::value(const QString& key) const {
 
 bool KdeDocument::stage(const QString& key, const SettingValue& value) {
 #ifdef HOLONIGHT_HAVE_KCONFIG
-  if (!config) return false;
+  if (!config) {
+    return false;
+  }
   const KConfigGroup group(config.get(), kdeGroup(key));
   const auto member = kdeMember(key);
-  if (group.isImmutable() || group.isEntryImmutable(member)) return false;
-  if (value && kdeFontKey(member) && !QFont{}.fromString(*value)) return false;
+  if (group.isImmutable() || group.isEntryImmutable(member)) {
+    return false;
+  }
+  if (value && kdeFontKey(member) && !QFont{}.fromString(*value)) {
+    return false;
+  }
   changes[key] = value;
   return true;
 #else
@@ -81,22 +99,29 @@ bool KdeDocument::stage(const QString& key, const SettingValue& value) {
 
 bool KdeDocument::commit(const QString& path) {
 #ifdef HOLONIGHT_HAVE_KCONFIG
-  if (changes.isEmpty()) return true;
-  if (!QDir().mkpath(QFileInfo(path).absolutePath()) || readText(path) != source) return false;
+  if (changes.isEmpty()) {
+    return true;
+  }
+  if (!QDir().mkpath(QFileInfo(path).absolutePath()) || readText(path) != source) {
+    return false;
+  }
   for (auto it = changes.begin(); it != changes.end(); ++it) {
     KConfigGroup group(config.get(), kdeGroup(it.key()));
     const auto member = kdeMember(it.key());
-    if (!it.value())
+    if (!it.value()) {
       group.deleteEntry(member, KConfigBase::Notify);
-    else if (kdeFontKey(member)) {
+    } else if (kdeFontKey(member)) {
       QFont font;
       font.fromString(*it.value());
       group.writeEntry(member, font, KConfigBase::Notify);
-    } else
+    } else {
       group.writeEntry(member, *it.value(), KConfigBase::Notify);
+    }
   }
 #if KCONFIG_VERSION >= QT_VERSION_CHECK(6, 33, 0)
-  if (config->syncNow()) return true;
+  if (config->syncNow()) {
+    return true;
+  }
 #else
   if (config->sync()) return true;
 #endif
@@ -128,7 +153,9 @@ bool applyKdeSettings(const AdapterOptions& options, const Snapshot& snapshot, Q
     const auto result = document.value(key);
     if (!result) {
       outputs.append(readFailure(output_id, result.error()));
-      if (result.error() == ReadError::Unavailable) continue;
+      if (result.error() == ReadError::Unavailable) {
+        continue;
+      }
       return false;
     }
     const auto& current = *result;
@@ -138,7 +165,7 @@ bool applyKdeSettings(const AdapterOptions& options, const Snapshot& snapshot, Q
           {.name = output_id, .status = "conflict", .mode = "live", .diagnostic = "custom setting preserved"});
       continue;
     }
-    if (current != std::optional<QString>(desired) && !document.stage(key, desired)) {
+    if (current != desired && !document.stage(key, desired)) {
       outputs.append({
           .name = output_id,
           .status = QStringLiteral("error"),
@@ -147,20 +174,31 @@ bool applyKdeSettings(const AdapterOptions& options, const Snapshot& snapshot, Q
       });
       return false;
     }
-    if (current != std::optional<QString>(desired)) {
-      planned.append({.kind = Undo::Kind::Kde, .target = kde_path, .key = key, .value = current});
+    if (current != desired) {
+      planned.append({
+          .kind = Undo::Kind::Kde,
+          .target = kde_path,
+          .key = key,
+          .value = current,
+          .written = desired,
+      });
     }
     const QJsonObject old = entries.value(output_id).toObject();
     entries[output_id] = stateEntry(baseline(options, old, current), desired, QStringLiteral("kde"), kde_path, key);
     outputs.append({
         .name = output_id,
-        .status = current == std::optional<QString>(desired) ? QStringLiteral("unchanged") : QStringLiteral("applied"),
+        .status = current == desired ? QStringLiteral("unchanged") : QStringLiteral("applied"),
         .mode = QStringLiteral("relaunch"),
         .diagnostic = {},
     });
   }
   if (!document.commit(kde_path)) {
-    outputs.append({"kde", "error", "relaunch", "KDE settings changed externally or could not be synchronized"});
+    outputs.append({
+        .name = "kde",
+        .status = "error",
+        .mode = "relaunch",
+        .diagnostic = "KDE settings changed externally or could not be synchronized",
+    });
     return false;
   }
   undo.append(planned);

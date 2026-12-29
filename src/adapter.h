@@ -28,6 +28,8 @@ struct Undo {
   QString target;
   QString key;
   std::optional<QString> value;
+  // During apply, rollback must not overwrite edits made after publication.
+  std::optional<QString> written;
 };
 
 enum class ReadError : std::uint8_t { Unavailable, PermissionDenied, InvalidFormat, IoFailure };
@@ -46,6 +48,7 @@ struct AdapterOptions {
   ApplyPolicy policy = ApplyPolicy::Preserve;
   QString labwc_config;
   QString backup_location;
+  std::optional<QJsonObject> ownership;
   bool require_reload = false;
   bool reload_native = false;
   [[nodiscard]] bool replace() const { return policy == ApplyPolicy::Replace; }
@@ -69,11 +72,13 @@ struct LoadedAppearance {
 [[nodiscard]] bool manuallyChanged(const QJsonObject& old, const std::optional<QString>& current);
 [[nodiscard]] std::optional<QString> baseline(const AdapterOptions& options, const QJsonObject& old,
                                               const std::optional<QString>& current);
-[[nodiscard]] std::expected<QString, int> prepareReplacementBackup(GSettingsBackend& backend,
-                                                                   const AdapterOptions& options,
-                                                                   const Tier1Projection& projection,
-                                                                   const CanonicalInput& input);
+[[nodiscard]] std::expected<QString, Output> prepareReplacementBackup(GSettingsBackend& backend,
+                                                                      const AdapterOptions& options,
+                                                                      const Tier1Projection& projection,
+                                                                      const CanonicalInput& input);
 [[nodiscard]] std::optional<Undo::Kind> undoKind(const QString& kind);
+[[nodiscard]] std::optional<int> validateState(const AdapterOptions& options, const QString& operation,
+                                               const QJsonObject& state);
 [[nodiscard]] int apply(const AdapterOptions& options, const QString& appearance, const QString& operation);
 [[nodiscard]] int status(const AdapterOptions& options, const std::optional<QString>& appearance);
 [[nodiscard]] int revert(const AdapterOptions& options);

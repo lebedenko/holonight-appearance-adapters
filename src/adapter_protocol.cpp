@@ -41,11 +41,15 @@ int respond(const AdapterOptions& options, QString operation, const QList<Output
       {QStringLiteral("success"), !hard_error},
       {QStringLiteral("degraded"), degraded},
       {QStringLiteral("outputs"), encoded},
-      {QStringLiteral("capabilities"),
-       QJsonArray{"replace-policy", "labwc-titlebar", "labwc-managed-appearance", "labwc-shortcuts"}},
+      {
+          QStringLiteral("capabilities"),
+          QJsonArray{"replace-policy", "labwc-titlebar", "labwc-managed-appearance", "labwc-shortcuts"},
+      },
       {QStringLiteral("backup_location"), options.backup_location},
   };
-  if (!titlebar.isEmpty()) root.insert("titlebar", titlebar);
+  if (!titlebar.isEmpty()) {
+    root.insert("titlebar", titlebar);
+  }
   QFile standard_output;
   if (!standard_output.open(stdout, QIODevice::WriteOnly)) {
     return 1;
@@ -71,7 +75,12 @@ Output readFailure(const QString& name, ReadError error) {
       reason = "configuration I/O failure";
       break;
   }
-  return {name, error == ReadError::Unavailable ? "unavailable" : "error", "live", reason};
+  return {
+      .name = name,
+      .status = error == ReadError::Unavailable ? "unavailable" : "error",
+      .mode = "live",
+      .diagnostic = reason,
+  };
 }
 
 }  // namespace Adapter

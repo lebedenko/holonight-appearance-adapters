@@ -29,6 +29,7 @@ case "$*" in
   "--user reload wayland-wm@labwc.service")
     printf 'reload\n' >> "$TEST_RELOAD_LOG"
     if [ -n "$TEST_EDIT" ]; then
+      if [ -n "$TEST_ASSET" ]; then echo external > "$TEST_ASSET"; fi
       test -f "$TEST_JOURNAL" && echo '# external' >> "$TEST_EDIT"
     fi
     exit "${TEST_RELOAD_STATUS:-0}" ;;
@@ -310,6 +311,16 @@ esac
     result = run(check=False, environment=dict(managed, TEST_EDIT=str(appearance), TEST_JOURNAL=str(journal)))
     assert result['canonical']['status'] == 'error' and '# external' in appearance.read_text()
     assert not journal.exists() and (theme / 'themerc').read_bytes() == before
+    appearance.write_text(alternate)
+    asset = theme / 'themerc'
+    result = run(check=False, environment=dict(managed, TEST_EDIT=str(appearance), TEST_JOURNAL=str(journal),
+                                               TEST_ASSET=str(asset)))
+    assert journal.exists() and asset.read_text().strip() == 'external'
+    assert any(name.startswith('rollback/') for name in result)
+    assert run('status', check=False)['labwc/recovery']['status'] == 'error'
+    asset.write_bytes(before)
+    run('status')
+    assert not journal.exists()
     appearance.write_text(fixture)
     # A changed title font is preserved and blocks a complete labwc update.
     rc.write_text(rc.read_text().replace('Inter', 'External'))

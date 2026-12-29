@@ -25,23 +25,38 @@ QString statePath() {
 [[nodiscard]] ReadResult readText(const QString& path) {
   std::error_code error;
   const auto status = std::filesystem::status(path.toStdString(), error);
-  if (error == std::errc::no_such_file_or_directory && !QFileInfo(path).isSymLink()) return std::nullopt;
-  if (error == std::errc::permission_denied) return std::unexpected(ReadError::PermissionDenied);
-  if (error || !std::filesystem::is_regular_file(status)) return std::unexpected(ReadError::IoFailure);
+  if (error == std::errc::no_such_file_or_directory && !QFileInfo(path).isSymLink()) {
+    return std::nullopt;
+  }
+  if (error == std::errc::permission_denied) {
+    return std::unexpected(ReadError::PermissionDenied);
+  }
+  if (error || !std::filesystem::is_regular_file(status)) {
+    return std::unexpected(ReadError::IoFailure);
+  }
   QFile file(path);
-  if (!file.open(QIODevice::ReadOnly))
+  if (!file.open(QIODevice::ReadOnly)) {
     return std::unexpected(file.error() == QFileDevice::PermissionsError ? ReadError::PermissionDenied
                                                                          : ReadError::IoFailure);
+  }
   const auto bytes = file.readAll();
-  if (file.error() != QFileDevice::NoError) return std::unexpected(ReadError::IoFailure);
-  if (!bytes.isValidUtf8() || bytes.contains(char{})) return std::unexpected(ReadError::InvalidFormat);
+  if (file.error() != QFileDevice::NoError) {
+    return std::unexpected(ReadError::IoFailure);
+  }
+  if (!bytes.isValidUtf8() || bytes.contains(char{})) {
+    return std::unexpected(ReadError::InvalidFormat);
+  }
   return QString::fromUtf8(bytes);
 }
 
 std::optional<QJsonObject> readJsonObject(const QString& path) {
   const auto text = readText(path);
-  if (!text) return std::nullopt;
-  if (!*text) return QJsonObject{};
+  if (!text) {
+    return std::nullopt;
+  }
+  if (!*text) {
+    return QJsonObject{};
+  }
   QJsonParseError error;
   const QJsonDocument document = QJsonDocument::fromJson((*text)->toUtf8(), &error);
   if (error.error != QJsonParseError::NoError || !document.isObject()) {
@@ -58,7 +73,8 @@ bool writeJsonObject(const QString& path, const QJsonObject& object) {
   if (!file.open(QIODevice::WriteOnly)) {
     return false;
   }
-  if (file.write(QJsonDocument(object).toJson(QJsonDocument::Compact)) < 0) {
+  const auto data = QJsonDocument(object).toJson(QJsonDocument::Compact);
+  if (file.write(data) != data.size()) {
     return false;
   }
   return file.commit();
@@ -83,50 +99,42 @@ std::optional<QString> originalValue(const QJsonObject& old, const std::optional
 }
 
 bool manuallyChanged(const QJsonObject& old, const std::optional<QString>& current) {
-  return !old.isEmpty() && current != std::optional<QString>(old["last"].toString());
+  return !old.isEmpty() && current != old["last"].toString();
 }
 std::optional<QString> baseline(const AdapterOptions& options, const QJsonObject& old,
                                 const std::optional<QString>& current) {
   return options.replace() && manuallyChanged(old, current) ? current : originalValue(old, current);
 }
-std::expected<QString, int> prepareReplacementBackup(GSettingsBackend& backend, const AdapterOptions& options,
-                                                     const Tier1Projection& projection, const CanonicalInput& input) {
+std::expected<QString, Output> prepareReplacementBackup(GSettingsBackend& backend, const AdapterOptions& options,
+                                                        const Tier1Projection& projection,
+                                                        const CanonicalInput& input) {
+  const auto failure = std::unexpected(Output{
+      .name = "backup",
+      .status = "error",
+      .mode = "live",
+      .diagnostic = "Appearance backup failed; no replacement was performed",
+  });
   QTemporaryDir backup(QFileInfo(statePath()).absolutePath() + "/appearance-backup-XXXXXX");
   if (!backup.isValid()) {
-    return std::unexpected(respond(options, "apply",
-                                   {
-                                       {
-                                           .name = "backup",
-                                           .status = "error",
-                                           .mode = "live",
-                                           .diagnostic = "Appearance backup failed; no replacement was performed",
-                                       },
-                                   },
-                                   true));
+    return failure;
   }
-  backup.setAutoRemove(false);
 
   QJsonObject manifest;
-  QJsonObject settings, presence;
+  QJsonObject settings;
+  QJsonObject presence;
   for (const auto& [target, value] : projection.gsettings) {
     bool present = false;
     const auto current = backend.read(QString::fromStdString(target), &present);
+    if (!current && current.error() != ReadError::Unavailable) {
+      return failure;
+    }
     presence[QString::fromStdString(target)] = present;
     settings[QString::fromStdString(target)] =
         current && *current ? QJsonValue(**current) : QJsonValue(QJsonValue::Null);
   }
   if (!writeJsonObject(backup.path() + "/gsettings.json", settings) ||
       !writeJsonObject(backup.path() + "/gsettings-presence.json", presence)) {
-    return std::unexpected(respond(options, "apply",
-                                   {
-                                       {
-                                           .name = "backup",
-                                           .status = "error",
-                                           .mode = "live",
-                                           .diagnostic = "Appearance backup failed; no replacement was performed",
-                                       },
-                                   },
-                                   true));
+    return failure;
   }
   QStringList paths{
       statePath(),
@@ -153,44 +161,18 @@ std::expected<QString, int> prepareReplacementBackup(GSettingsBackend& backend, 
   for (const auto& path : paths) {
     const QString name = QString::number(index++);
     if (QFileInfo(path).isSymLink()) {
-      return std::unexpected(respond(options, "apply",
-                                     {
-                                         {
-                                             .name = "backup",
-                                             .status = "error",
-                                             .mode = "live",
-                                             .diagnostic = "Appearance backup failed; no replacement was performed",
-                                         },
-                                     },
-                                     true));
+      return failure;
     }
     const bool exists = QFileInfo::exists(path);
     manifest[path] = exists ? QJsonValue(name) : QJsonValue(QJsonValue::Null);
     if (exists && !QFile::copy(path, backup.path() + '/' + name)) {
-      return std::unexpected(respond(options, "apply",
-                                     {
-                                         {
-                                             .name = "backup",
-                                             .status = "error",
-                                             .mode = "live",
-                                             .diagnostic = "Appearance backup failed; no replacement was performed",
-                                         },
-                                     },
-                                     true));
+      return failure;
     }
   }
   if (!writeJsonObject(backup.path() + "/manifest.json", manifest)) {
-    return std::unexpected(respond(options, "apply",
-                                   {
-                                       {
-                                           .name = "backup",
-                                           .status = "error",
-                                           .mode = "live",
-                                           .diagnostic = "Appearance backup failed; no replacement was performed",
-                                       },
-                                   },
-                                   true));
+    return failure;
   }
+  backup.setAutoRemove(false);
   return backup.path();
 }
 
@@ -210,8 +192,37 @@ std::optional<Undo::Kind> undoKind(const QString& kind) {
   if (kind == "kde") {
     return Undo::Kind::Kde;
   }
-  if (kind == "gsettings") return Undo::Kind::GSettings;
+  if (kind == "gsettings") {
+    return Undo::Kind::GSettings;
+  }
   return std::nullopt;
 }
 
+std::optional<int> validateState(const AdapterOptions& options, const QString& operation, const QJsonObject& state) {
+  const auto entries = state.value("entries");
+  if (!entries.isUndefined() && !entries.isObject()) {
+    return respond(options, operation,
+                   {{.name = "state", .status = "error", .mode = "live", .diagnostic = "invalid ownership entries"}},
+                   true);
+  }
+  for (const auto& value : entries.toObject()) {
+    if (value.isNull()) {
+      continue;
+    }
+    const auto entry = value.toObject();
+    if (!undoKind(entry["kind"].toString()) || !entry["last"].isString() || !entry["target"].isString()) {
+      return respond(options, operation,
+                     {
+                         {
+                             .name = "state",
+                             .status = "error",
+                             .mode = "live",
+                             .diagnostic = "unknown backend kind or malformed ownership entry",
+                         },
+                     },
+                     true);
+    }
+  }
+  return std::nullopt;
+}
 }  // namespace Adapter

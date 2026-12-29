@@ -66,6 +66,8 @@ add_executable(holonight-appearance-adapter
   src/adapter_protocol.cpp
   src/adapter_state.cpp
   src/adapter_main.cpp
+  src/labwc_recovery.cpp
+  src/labwc_adapter.cpp
   src/gsettings_backend.cpp
   src/gtk_settings.cpp
   src/kde_settings.cpp
@@ -140,7 +142,7 @@ if(BUILD_TESTING)
 endif()
 
 find_program(CLANG_FORMAT clang-format)
-file(GLOB_RECURSE FORMAT_FILES CONFIGURE_DEPENDS include/*.h src/*.cpp src/*.inc src/*.h tests/*.cpp probes/*.cpp)
+file(GLOB_RECURSE FORMAT_FILES CONFIGURE_DEPENDS include/*.h src/*.cpp src/*.h tests/*.cpp probes/*.cpp)
 if(CLANG_FORMAT)
   add_custom_target(format COMMAND ${CLANG_FORMAT} -i ${FORMAT_FILES})
   add_custom_target(format-check COMMAND ${CLANG_FORMAT} --dry-run --Werror ${FORMAT_FILES})

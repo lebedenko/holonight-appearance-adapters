@@ -2,25 +2,13 @@
 #include "desktop_settings.h"
 #include "holonight/qt_bridge.h"
 #include "labwc_adapter.h"
-#include "labwc_theme.h"
 #include "semanticappearance.h"
 
 #include <QDir>
-#include <QDomDocument>
 #include <QFile>
-#include <QProcess>
-#include <QRegularExpression>
-#include <QSaveFile>
-#include <QTemporaryDir>
 
-#include <csignal>
-#include <holonight/config/appearance.h>
-#include <holonight/config/shortcuts.h>
 #include <holonight/config/store.h>
-#include <holonight_system/compositor/KeyboardShortcuts.h>
-#include <limits>
 #include <ranges>
-#include <unistd.h>
 
 namespace Adapter {
 bool canonicalCurrent(const QString& path, const CanonicalInput& input) {
@@ -57,7 +45,6 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
   return LoadedAppearance{*parsed.value, std::move(input)};
 }
 
-#include "labwc_adapter.inc"
 [[nodiscard]] bool restoreOne(const Undo& item) {
   switch (item.kind) {
     case Undo::Kind::File:

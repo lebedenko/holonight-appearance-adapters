@@ -6,4 +6,3 @@ task test
 task format-check
 task tidy
 reuse lint
-clang-format --dry-run --Werror src/labwc_adapter.inc

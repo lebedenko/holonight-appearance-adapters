@@ -123,7 +123,9 @@ bool KdeDocument::commit(const QString& path) {
     return true;
   }
 #else
-  if (config->sync()) return true;
+  if (config->sync()) {
+    return true;
+  }
 #endif
   config->markAsClean();
 #else

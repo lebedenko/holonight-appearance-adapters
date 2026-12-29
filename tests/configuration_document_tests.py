@@ -108,3 +108,26 @@ with tempfile.TemporaryDirectory() as temporary:
     assert json.loads(setting('get', 'icon-theme')) == quoted
     keyfile = (root / 'config/glib-2.0/settings/keyfile').read_text()
     assert 'cursor-theme=' in keyfile and 'font-name=' not in keyfile
+
+    run()
+    gtk = root / 'config/gtk-4.0/settings.ini'
+    saved = gtk.read_bytes()
+    gtk.unlink()
+    gtk.mkdir()
+    run(success=False)
+    run('revert', success=False)
+    retained = json.loads(state.read_text())['entries']
+    assert retained and all(key.startswith('gtk4/') for key in retained)
+    gtk.rmdir()
+    gtk.write_bytes(saved)
+    run('revert')
+    assert not json.loads(state.read_text())['entries']
+    state.write_text(json.dumps({'entries': {'bad': {'kind': 'unknown', 'target': 'x', 'last': 'y'}}}))
+    run('revert', success=False)
+    assert 'bad' in json.loads(state.read_text())['entries']
+    if not kconfig:
+        state.write_text(json.dumps({'entries': {'kde/General/font': {
+            'kind': 'kde', 'target': str(root / 'config/kdeglobals'), 'key': 'General/font',
+            'original': None, 'last': 'managed'}}}))
+        assert run('revert')['degraded']
+        assert 'kde/General/font' in json.loads(state.read_text())['entries']

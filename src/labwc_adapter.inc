@@ -173,12 +173,21 @@ bool releaseChangedOverride(const QJsonObject& entry) {
   }
   return setFileValue(path, file + retained.join('\n') + '\n');
 }
-std::optional<QString> labwcCurrent(const QJsonObject& entry) {
-  if (entry["kind"] == "labwc-override") {
-    return overrideValue(entry["target"].toString());
+ReadResult labwcCurrent(const QJsonObject& entry) {
+  const auto path = entry["target"].toString();
+  const auto text = readText(path);
+  if (!text || !*text || entry["kind"] == "labwc-file") return text;
+  if (entry["kind"] == "labwc-font") {
+    QDomDocument doc;
+    if (!labwcDocument(path, doc)) return std::unexpected(ReadError::InvalidFormat);
+    const auto key = entry["key"].toString();
+    const auto element = fontElement(doc, key.section('/', 0, 0)).firstChildElement(key.section('/', 1, 1));
+    return element.isNull() ? SettingValue{} : SettingValue(element.text());
   }
-  return entry["kind"].toString() == "labwc-file" ? fileValue(entry["target"].toString())
-                                                  : labwcFontValue(entry["target"].toString(), entry["key"].toString());
+  if (entry["kind"] != "labwc-override") return std::unexpected(ReadError::InvalidFormat);
+  if (((*text)->contains(overrideBegin) || (*text)->contains(overrideEnd)) && !overrideValue(path))
+    return std::unexpected(ReadError::InvalidFormat);
+  return overrideValue(path);
 }
 bool labwcSet(const QJsonObject& entry, const std::optional<QString>& value) {
   if (entry["kind"] == "labwc-override") {
@@ -471,7 +480,9 @@ bool recoverLabwc() {
     const auto before = journal->value("before").toObject();
     for (auto it = before.begin(); it != before.end(); ++it) {
       const auto entry = it.value().toObject();
-      const auto current = labwcCurrent(entry);
+      const auto result = labwcCurrent(entry);
+      if (!result) return false;
+      const auto& current = *result;
       const auto original = originalValue(entry, std::nullopt);
       if (current == original) {
         continue;
@@ -646,6 +657,7 @@ bool prepareLabwcExpected(QMap<QString, QString>& expected, const QJsonObject& e
   for (auto it = expected.begin(); it != expected.end(); ++it) {
     const auto old = entries.value(it.key()).toObject();
     const QString target = it.key().startsWith("labwc/file/") ? directory + '/' + it.key().mid(11) : configPath;
+    if (!readText(target)) return false;
     if ((!old.isEmpty() && old["target"].toString() != target) || QFileInfo(target).isSymLink()) {
       return false;
     }
@@ -671,7 +683,9 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
     const auto rendered = renderLabwc(appearance, entries, outputs);
     if (!rendered) return false;
     const auto path = effectiveLabwcPath();
-    const auto previous = fileValue(path);
+    const auto result = readText(path);
+    if (!result) return false;
+    const auto& previous = *result;
     const bool changed = previous != rendered->xml;
     if (changed) {
       if (!setFileValue(path, rendered->xml)) return false;
@@ -686,6 +700,7 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
   QMap<QString, QByteArray> files;
   auto expected = labwcExpected(appearance, &files);
   const bool assetsOnly = managedLabwc() || labwcUsesPackagedConfig();
+  if (!labwcCurrent({{"kind", "labwc-override"}, {"target", labwcDirectory() + "/themerc-override"}})) return false;
   if (assetsOnly || !replacementPolicy().replace) {
     labwcOverrides(files, outputs);
   }

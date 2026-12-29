@@ -41,6 +41,8 @@
 #endif
 
 #include <cstdint>
+#include <expected>
+#include <filesystem>
 #include <limits>
 #include <optional>
 
@@ -137,16 +139,51 @@ int respond(QString operation, const QList<Output>& outputs, bool hard_error = f
   return hard_error ? 1 : 0;
 }
 
-std::optional<QJsonObject> readJsonObject(const QString& path) {
+enum class ReadError : std::uint8_t { Unavailable, PermissionDenied, InvalidFormat, IoFailure };
+using SettingValue = std::optional<QString>;
+using ReadResult = std::expected<SettingValue, ReadError>;
+
+Output readFailure(const QString& name, ReadError error) {
+  QString reason;
+  switch (error) {
+    case ReadError::Unavailable:
+      reason = "backend, schema or key unavailable";
+      break;
+    case ReadError::PermissionDenied:
+      reason = "permission denied";
+      break;
+    case ReadError::InvalidFormat:
+      reason = "invalid configuration format";
+      break;
+    case ReadError::IoFailure:
+      reason = "configuration I/O failure";
+      break;
+  }
+  return {name, error == ReadError::Unavailable ? "unavailable" : "error", "live", reason};
+}
+
+[[nodiscard]] ReadResult readText(const QString& path) {
+  std::error_code error;
+  const auto status = std::filesystem::status(path.toStdString(), error);
+  if (error == std::errc::no_such_file_or_directory && !QFileInfo(path).isSymLink()) return std::nullopt;
+  if (error == std::errc::permission_denied) return std::unexpected(ReadError::PermissionDenied);
+  if (error || !std::filesystem::is_regular_file(status)) return std::unexpected(ReadError::IoFailure);
   QFile file(path);
-  if (!file.exists()) {
-    return QJsonObject{};
-  }
-  if (!file.open(QIODevice::ReadOnly)) {
-    return std::nullopt;
-  }
+  if (!file.open(QIODevice::ReadOnly))
+    return std::unexpected(file.error() == QFileDevice::PermissionsError ? ReadError::PermissionDenied
+                                                                         : ReadError::IoFailure);
+  const auto bytes = file.readAll();
+  if (file.error() != QFileDevice::NoError) return std::unexpected(ReadError::IoFailure);
+  if (!bytes.isValidUtf8() || bytes.contains(char{})) return std::unexpected(ReadError::InvalidFormat);
+  return QString::fromUtf8(bytes);
+}
+
+std::optional<QJsonObject> readJsonObject(const QString& path) {
+  const auto text = readText(path);
+  if (!text) return std::nullopt;
+  if (!*text) return QJsonObject{};
   QJsonParseError error;
-  const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &error);
+  const QJsonDocument document = QJsonDocument::fromJson((*text)->toUtf8(), &error);
   if (error.error != QJsonParseError::NoError || !document.isObject()) {
     return std::nullopt;
   }
@@ -167,14 +204,13 @@ bool writeJsonObject(const QString& path, const QJsonObject& object) {
   return file.commit();
 }
 
-std::optional<QString> iniValue(const QString& path, const QString& key) {  // NOLINT
-  QFile file(path);
-  if (!file.open(QIODevice::ReadOnly)) {
-    return std::nullopt;
-  }
+ReadResult iniValue(const QString& path, const QString& key) {
+  const auto text = readText(path);
+  if (!text || !*text) return text;
   bool settings = false;
-  for (const QByteArray& raw : file.readAll().split('\n')) {
-    const QString line = QString::fromUtf8(raw);
+  for (const auto& line : (*text)->split('\n')) {
+    if (line.trimmed().startsWith('[') && !line.trimmed().endsWith(']'))
+      return std::unexpected(ReadError::InvalidFormat);
     const QString trimmed = line.trimmed();
     if (trimmed.startsWith(u'[') && trimmed.endsWith(u']')) {
       settings = trimmed == QStringLiteral("[Settings]");
@@ -283,8 +319,14 @@ QFont projectedFont(const Snapshot& snapshot, bool fixed) {
   return font;
 }
 
-std::optional<QString> kdeValue(const QString& path, const QString& key) {  // NOLINT
+ReadResult kdeValue(const QString& path, const QString& key) {  // NOLINT
 #ifdef HOLONIGHT_HAVE_KCONFIG
+  const auto text = readText(path);
+  if (!text || !*text) return text;
+  for (const auto& line : (*text)->split('\n')) {
+    if (line.trimmed().startsWith('[') && !line.trimmed().endsWith(']'))
+      return std::unexpected(ReadError::InvalidFormat);
+  }
   KConfig config(path, KConfig::SimpleConfig);
   KConfigGroup group(&config, kdeGroup(key));
   const QString member = kdeMember(key);
@@ -298,7 +340,7 @@ std::optional<QString> kdeValue(const QString& path, const QString& key) {  // N
 #else
   Q_UNUSED(path)
   Q_UNUSED(key)
-  return std::nullopt;
+  return std::unexpected(ReadError::Unavailable);
 #endif
 }
 
@@ -361,9 +403,9 @@ std::optional<SettingsKey> schemaKey(const QString& target) {
   return key;
 }
 
-std::optional<QString> getGSetting(const QString& target, bool* userSet = nullptr) {
+ReadResult getGSetting(const QString& target, bool* userSet = nullptr) {
   const auto key = schemaKey(target);
-  if (!key) return std::nullopt;
+  if (!key) return std::unexpected(ReadError::Unavailable);
   auto* settings = key->settings.get();
   const auto* member = key->member.constData();
   if (userSet) {
@@ -386,7 +428,7 @@ bool setGSetting(const QString& target, const std::optional<QString>& value) {
   g_settings_sync();
   bool present = false;
   const auto actual = getGSetting(target, &present);
-  return actual && (value ? present && actual == value : !present);
+  return actual && (value ? present && *actual == value : !present);
 }
 
 struct CanonicalInput {
@@ -489,16 +531,14 @@ bool applyGSettings(const Tier1Projection& projection, QJsonObject& entries, QLi
     const QString target = QString::fromStdString(target_value);
     const QString desired = QString::fromStdString(projected);
     bool present = false;
-    const auto current = getGSetting(target, &present);
-    if (!current) {
-      outputs.append({
-          .name = target,
-          .status = QStringLiteral("unavailable"),
-          .mode = QStringLiteral("live"),
-          .diagnostic = QStringLiteral("schema or key is unavailable"),
-      });
-      continue;
+    const auto result = getGSetting(target, &present);
+    if (!result) {
+      outputs.append(readFailure(target, result.error()));
+      if (result.error() == ReadError::Unavailable) continue;
+      restoreUndo(undo);
+      return false;
     }
+    const auto& current = *result;
     if (!replacementPolicy().replace && manuallyChanged(entries.value(target).toObject(), current)) {
       outputs.append({.name = target, .status = "conflict", .mode = "live", .diagnostic = "custom setting preserved"});
       continue;
@@ -544,7 +584,15 @@ bool applyGtkSettings(const Tier1Projection& projection, QJsonObject& entries, Q
     for (const auto& [key_value, projected] : *values) {
       const QString key = QString::fromStdString(key_value);
       const QString desired = QString::fromStdString(projected);
-      const auto current = iniValue(path, key);
+      const auto result = iniValue(path, key);
+      if (!result) {
+        outputs.append(readFailure(major + '/' + key, result.error()));
+        if (result.error() == ReadError::Unavailable) continue;
+        restoreUndo(undo);
+        return false;
+      }
+      const auto& current = *result;
+
       if (!replacementPolicy().replace && manuallyChanged(entries.value(major + u'/' + key).toObject(), current)) {
         outputs.append({
             .name = major + u'/' + key,
@@ -588,7 +636,15 @@ bool applyKdeSettings(const Snapshot& snapshot, QJsonObject& entries, QList<Outp
   const QString kde_path = configHome() + QStringLiteral("/kdeglobals");
   for (const auto& [key, desired] : kdeProjection(snapshot)) {
     const QString output_id = QStringLiteral("kde/") + key;
-    const auto current = kdeValue(kde_path, key);
+    const auto result = kdeValue(kde_path, key);
+    if (!result) {
+      outputs.append(readFailure(output_id, result.error()));
+      if (result.error() == ReadError::Unavailable) continue;
+      restoreUndo(undo);
+      return false;
+    }
+    const auto& current = *result;
+
     if (!replacementPolicy().replace && manuallyChanged(entries.value(output_id).toObject(), current)) {
       outputs.append(
           {.name = output_id, .status = "conflict", .mode = "live", .diagnostic = "custom setting preserved"});
@@ -674,7 +730,8 @@ std::optional<int> prepareReplacementBackup(const Tier1Projection& projection, c
     bool present = false;
     const auto current = getGSetting(QString::fromStdString(target), &present);
     presence[QString::fromStdString(target)] = present;
-    settings[QString::fromStdString(target)] = current ? QJsonValue(*current) : QJsonValue(QJsonValue::Null);
+    settings[QString::fromStdString(target)] =
+        current && *current ? QJsonValue(**current) : QJsonValue(QJsonValue::Null);
   }
   if (!writeJsonObject(backup.path() + "/gsettings.json", settings) ||
       !writeJsonObject(backup.path() + "/gsettings-presence.json", presence)) {
@@ -906,7 +963,7 @@ int apply(const QString& appearance, const QString& operation) {
   return respond(QStringLiteral("apply"), outputs);
 }
 
-std::optional<QString> entryCurrent(const QJsonObject& entry, bool* present = nullptr) {
+ReadResult entryCurrent(const QJsonObject& entry, bool* present = nullptr) {
   const QString kind = entry.value(QStringLiteral("kind")).toString();
   const QString target = entry.value(QStringLiteral("target")).toString();
   const QString key = entry.value(QStringLiteral("key")).toString();
@@ -938,7 +995,7 @@ bool setEntryValue(const QJsonObject& entry, const std::optional<QString>& value
   return setGSetting(target, entry["original_user_set"].toBool(true) ? value : std::nullopt);
 }
 
-Undo::Kind undoKind(const QString& kind) {
+std::optional<Undo::Kind> undoKind(const QString& kind) {
   if (kind == "labwc-override") {
     return Undo::Kind::LabwcOverride;
   }
@@ -954,7 +1011,8 @@ Undo::Kind undoKind(const QString& kind) {
   if (kind == "kde") {
     return Undo::Kind::Kde;
   }
-  return Undo::Kind::GSettings;
+  if (kind == "gsettings") return Undo::Kind::GSettings;
+  return std::nullopt;
 }
 
 QString statusDiagnostic(bool disabled, bool redirected, bool stale, bool available) {
@@ -1010,7 +1068,12 @@ QMap<QString, QByteArray> labwcStatusFiles(const QJsonObject& state, const std::
 Output statusEntry(const QString& name, const QJsonObject& entry, bool selected,
                    const std::optional<Snapshot>& snapshot, const std::map<QString, QString>& expected) {
   const QString kind = entry.value(QStringLiteral("kind")).toString();
-  const auto current = entryCurrent(entry);
+  const auto result = entryCurrent(entry);
+  if (!result) {
+    return readFailure(name, result.error());
+  }
+  const auto& current = *result;
+
   const QString mode = kind == QStringLiteral("gtk") || kind == QStringLiteral("kde") ? QStringLiteral("relaunch")
                                                                                       : QStringLiteral("live");
   const bool disabled = kind.startsWith("labwc-") && !selected;
@@ -1118,7 +1181,8 @@ int status(const std::optional<QString>& appearance) {
       .diagnostic = QStringLiteral("KDE ConfigCore dependency was unavailable at build time"),
   });
 #endif
-  return respond(QStringLiteral("status"), outputs);
+  return respond(QStringLiteral("status"), outputs,
+                 std::ranges::any_of(outputs, [](const Output& out) { return out.status == "error"; }));
 }
 
 void revertEntry(const QString& name, const QJsonObject& entry, QJsonObject& remaining, QList<Output>& outputs,
@@ -1128,7 +1192,14 @@ void revertEntry(const QString& name, const QJsonObject& entry, QJsonObject& rem
   const QString key = entry.value(QStringLiteral("key")).toString();
   const QString last = entry.value(QStringLiteral("last")).toString();
   bool present = true;
-  const auto current = entryCurrent(entry, &present);
+  const auto result = entryCurrent(entry, &present);
+  if (!result) {
+    remaining[name] = entry;
+    outputs.append(readFailure(name, result.error()));
+    return;
+  }
+  const auto& current = *result;
+
   const QString mode = kind == QStringLiteral("gtk") || kind == QStringLiteral("kde") ? QStringLiteral("relaunch")
                                                                                       : QStringLiteral("live");
   if (current != std::optional<QString>(last)) {
@@ -1164,7 +1235,7 @@ void revertEntry(const QString& name, const QJsonObject& entry, QJsonObject& rem
     return;
   }
   undo.append({
-      .kind = undoKind(kind),
+      .kind = undoKind(kind).value(),
       .target = target,
       .key = key,
       .value = present ? current : std::nullopt,
@@ -1310,6 +1381,18 @@ int main(int argc, char* argv[]) {  // NOLINT(bugprone-exception-escape)
     return labwcTitlebar(arguments);
   }
   if (const auto state = readJsonObject(statePath()); state) {
+    if (operation != "query") {
+      const auto entries = state->value("entries");
+      if (!entries.isUndefined() && !entries.isObject())
+        return respond(operation, {{"state", "error", "live", "invalid ownership entries"}}, true);
+      for (const auto& value : entries.toObject()) {
+        if (value.isNull()) continue;
+        const auto entry = value.toObject();
+        if (!undoKind(entry["kind"].toString()) || !entry["last"].isString() || !entry["target"].isString())
+          return respond(operation, {{"state", "error", "live", "unknown backend kind or malformed ownership entry"}},
+                         true);
+      }
+    }
     replacementPolicy().backup_location = state->value("backup_location").toString();
   }
   if (operation == QStringLiteral("status")) {

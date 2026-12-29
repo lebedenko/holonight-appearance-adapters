@@ -173,3 +173,19 @@ with tempfile.TemporaryDirectory() as temporary:
     run(success=False, environment=dict(alternate, CA_TEST_EDIT_GTK=str(unusual_gtk)))
     assert '# concurrent edit' in unusual_gtk.read_text()
     assert 'gtk-font-name' not in unusual_gtk.read_text()
+
+    if kconfig:
+        kde = unusual / 'kdeglobals'
+        immutable = '[General]\nColorScheme[$i]=External\n'
+        kde.write_text(immutable)
+        run(success=False, environment=alternate)
+        assert kde.read_text() == immutable
+        kde.write_text('[General]\nother=keep\n')
+        renames.write_text('')
+        run(environment=alternate)
+        assert renames.read_text().splitlines().count(str(kde)) == 1
+        stamp = kde.stat().st_mtime_ns
+        run(environment=alternate)
+        assert kde.stat().st_mtime_ns == stamp
+        run('revert', environment=alternate)
+        assert 'other=keep' in kde.read_text()

@@ -57,7 +57,7 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
       settings.gtk(item.target).changes[item.key] = item.value;
       return true;
     case Undo::Kind::Kde:
-      return setKdeValue(item.target, item.key, item.value);
+      return settings.kde(item.target).stage(item.key, item.value);
     case Undo::Kind::GSettings:
       return setGSetting(item.target, item.value);
   }
@@ -66,6 +66,12 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
 
 [[nodiscard]] QList<Undo> flushSettings(DesktopSettings& settings, const QList<Undo>& undo) {
   QList<Undo> failed;
+  for (auto& [path, doc] : settings.configs) {
+    if (!doc.commit(path)) {
+      for (const auto& item : undo)
+        if (item.kind == Undo::Kind::Kde && item.target == path && doc.changes.contains(item.key)) failed.append(item);
+    }
+  }
   for (const auto& [path, doc] : settings.documents) {
     if (!doc.commit(path)) {
       for (const auto& item : undo)
@@ -284,7 +290,7 @@ ReadResult entryCurrent(DesktopSettings& settings, const QJsonObject& entry, boo
     return settings.gtk(target).value(key);
   }
   if (kind == QStringLiteral("kde")) {
-    return kdeValue(target, key);
+    return settings.kde(target).value(key);
   }
   return getGSetting(target, present);
 }
@@ -301,7 +307,7 @@ bool setEntryValue(DesktopSettings& settings, const QJsonObject& entry, const st
     return true;
   }
   if (kind == QStringLiteral("kde")) {
-    return setKdeValue(target, key, value);
+    return settings.kde(target).stage(key, value);
   }
   return setGSetting(target, entry["original_user_set"].toBool(true) ? value : std::nullopt);
 }

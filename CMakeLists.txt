@@ -62,7 +62,11 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/labwc-fallback/themerc"
 add_custom_target(labwc-fallback ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/labwc-fallback/themerc")
 install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/labwc-fallback/" DESTINATION "${CMAKE_INSTALL_DATADIR}/themes/HoloNight/labwc")
 install(FILES docs/labwc-theme.xml docs/labwc-theme.md DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/${PROJECT_NAME}")
-add_executable(holonight-appearance-adapter src/adapter_main.cpp)
+add_executable(holonight-appearance-adapter
+  src/adapter_protocol.cpp
+  src/adapter_state.cpp
+  src/adapter_main.cpp
+  src/adapter_transaction.cpp)
 target_link_libraries(holonight-appearance-adapter PRIVATE holonight_appearance_consumer
   holonight_appearance_qt_bridge HolonightQt::Appearance HoloNight::Config HoloNightSystem::Compositor
   PkgConfig::GIO Qt6::Core Qt6::Xml holonight_labwc_theme)

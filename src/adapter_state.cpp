@@ -89,8 +89,8 @@ std::optional<QString> baseline(const AdapterOptions& options, const QJsonObject
                                 const std::optional<QString>& current) {
   return options.replace() && manuallyChanged(old, current) ? current : originalValue(old, current);
 }
-std::expected<QString, int> prepareReplacementBackup(const AdapterOptions& options, const Tier1Projection& projection,
-                                                     const CanonicalInput& input) {
+std::expected<QString, int> prepareReplacementBackup(GSettingsBackend& backend, const AdapterOptions& options,
+                                                     const Tier1Projection& projection, const CanonicalInput& input) {
   QTemporaryDir backup(QFileInfo(statePath()).absolutePath() + "/appearance-backup-XXXXXX");
   if (!backup.isValid()) {
     return std::unexpected(respond(options, "apply",
@@ -110,7 +110,7 @@ std::expected<QString, int> prepareReplacementBackup(const AdapterOptions& optio
   QJsonObject settings, presence;
   for (const auto& [target, value] : projection.gsettings) {
     bool present = false;
-    const auto current = getGSetting(QString::fromStdString(target), &present);
+    const auto current = backend.read(QString::fromStdString(target), &present);
     presence[QString::fromStdString(target)] = present;
     settings[QString::fromStdString(target)] =
         current && *current ? QJsonValue(**current) : QJsonValue(QJsonValue::Null);

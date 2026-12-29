@@ -72,3 +72,8 @@ extern "C" int statx(int __dirfd, const char* __path, int __flags, unsigned int 
   return next<int (*)(int, const char*, int, unsigned int, struct statx*)>("statx")(__dirfd, __path, __flags, __mask,
                                                                                     __buf);
 }
+
+extern "C" void g_settings_sync() {
+  if (const auto* log = std::getenv("CA_TEST_SYNC")) std::ofstream(log, std::ios::app) << "sync\n";
+  next<void (*)()>("g_settings_sync")();
+}

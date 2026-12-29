@@ -59,7 +59,7 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
     case Undo::Kind::Kde:
       return settings.kde(item.target).stage(item.key, item.value);
     case Undo::Kind::GSettings:
-      return setGSetting(item.target, item.value);
+      return settings.gsettings.stage(item.target, item.value);
   }
   return false;
 }
@@ -78,6 +78,9 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
         if (item.kind == Undo::Kind::Gtk && item.target == path) failed.append(item);
     }
   }
+  const auto failures = settings.gsettings.commit();
+  for (const auto& item : undo)
+    if (item.kind == Undo::Kind::GSettings && failures.contains(item.target)) failed.append(item);
   return failed;
 }
 
@@ -178,9 +181,10 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
   QJsonObject state = *state_document;
   QJsonObject entries = state.value(QStringLiteral("entries")).toObject();
   QList<Output> outputs;
+  GSettingsBackend backend;
   auto context = options;
   if (options.replace()) {
-    const auto backup = prepareReplacementBackup(options, projection, input);
+    const auto backup = prepareReplacementBackup(backend, options, projection, input);
     if (!backup) return backup.error();
     context.backup_location = *backup;
   }
@@ -193,7 +197,7 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
       ++it;
     }
   }
-  if (!render && !applyGSettings(options, projection, entries, outputs, undo)) {
+  if (!render && !applyGSettings(backend, options, projection, entries, outputs, undo)) {
     return transaction.abort();
   }
 
@@ -292,7 +296,7 @@ ReadResult entryCurrent(DesktopSettings& settings, const QJsonObject& entry, boo
   if (kind == QStringLiteral("kde")) {
     return settings.kde(target).value(key);
   }
-  return getGSetting(target, present);
+  return settings.gsettings.read(target, present);
 }
 
 bool setEntryValue(DesktopSettings& settings, const QJsonObject& entry, const std::optional<QString>& value) {
@@ -309,7 +313,7 @@ bool setEntryValue(DesktopSettings& settings, const QJsonObject& entry, const st
   if (kind == QStringLiteral("kde")) {
     return settings.kde(target).stage(key, value);
   }
-  return setGSetting(target, entry["original_user_set"].toBool(true) ? value : std::nullopt);
+  return settings.gsettings.stage(target, entry["original_user_set"].toBool(true) ? value : std::nullopt);
 }
 
 QString statusDiagnostic(bool disabled, bool redirected, bool stale, bool available) {

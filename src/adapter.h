@@ -34,6 +34,7 @@ enum class ReadError : std::uint8_t { Unavailable, PermissionDenied, InvalidForm
 using SettingValue = std::optional<QString>;
 using ReadResult = std::expected<SettingValue, ReadError>;
 
+struct GSettingsBackend;
 struct CanonicalInput {
   HoloNight::Config::DocumentSnapshot document;
   std::filesystem::path target;
@@ -68,7 +69,8 @@ struct LoadedAppearance {
 [[nodiscard]] bool manuallyChanged(const QJsonObject& old, const std::optional<QString>& current);
 [[nodiscard]] std::optional<QString> baseline(const AdapterOptions& options, const QJsonObject& old,
                                               const std::optional<QString>& current);
-[[nodiscard]] std::expected<QString, int> prepareReplacementBackup(const AdapterOptions& options,
+[[nodiscard]] std::expected<QString, int> prepareReplacementBackup(GSettingsBackend& backend,
+                                                                   const AdapterOptions& options,
                                                                    const Tier1Projection& projection,
                                                                    const CanonicalInput& input);
 [[nodiscard]] std::optional<Undo::Kind> undoKind(const QString& kind);

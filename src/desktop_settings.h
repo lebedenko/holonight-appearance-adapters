@@ -7,10 +7,17 @@
 #endif
 
 namespace Adapter {
-[[nodiscard]] ReadResult getGSetting(const QString& target, bool* userSet = nullptr);
-[[nodiscard]] bool setGSetting(const QString& target, const std::optional<QString>& value);
-[[nodiscard]] bool applyGSettings(const AdapterOptions& options, const Tier1Projection& projection,
-                                  QJsonObject& entries, QList<Output>& outputs, QList<Undo>& undo);
+struct SettingsSchema;
+struct GSettingsBackend {
+  std::map<QString, std::shared_ptr<SettingsSchema>> schemas;
+  QMap<QString, SettingValue> changes;
+  [[nodiscard]] ReadResult read(const QString& target, bool* userSet = nullptr);
+  [[nodiscard]] bool stage(const QString& target, const SettingValue& value);
+  [[nodiscard]] QStringList commit();
+};
+[[nodiscard]] bool applyGSettings(GSettingsBackend& backend, const AdapterOptions& options,
+                                  const Tier1Projection& projection, QJsonObject& entries, QList<Output>& outputs,
+                                  QList<Undo>& undo);
 struct GtkDocument {
   explicit GtkDocument(const QString& path);
   ReadResult source;
@@ -35,6 +42,7 @@ struct KdeDocument {
   [[nodiscard]] bool commit(const QString& path);
 };
 struct DesktopSettings {
+  GSettingsBackend gsettings;
   std::map<QString, KdeDocument> configs;
   KdeDocument& kde(const QString& path) { return configs.try_emplace(path, path).first->second; }
 

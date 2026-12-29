@@ -189,3 +189,17 @@ with tempfile.TemporaryDirectory() as temporary:
         assert kde.stat().st_mtime_ns == stamp
         run('revert', environment=alternate)
         assert 'other=keep' in kde.read_text()
+
+    syncs = root / 'syncs'
+    counted = dict(env, LD_PRELOAD=interposer, CA_TEST_SYNC=str(syncs))
+    run(environment=counted)
+    run(environment=counted)
+    assert syncs.read_text().splitlines() == ['sync']
+    run('revert', environment=counted)
+    assert syncs.read_text().splitlines() == ['sync', 'sync']
+    replacement = subprocess.run([adapter, 'apply', '--appearance', str(appearance), '--policy', 'replace', '--json'],
+                                 env=env, capture_output=True, text=True, check=True)
+    backup = Path(json.loads(replacement.stdout)['backup_location'])
+    assert json.loads((backup / 'gsettings.json').read_text())[schema + '/icon-theme'] == quoted
+    presence = json.loads((backup / 'gsettings-presence.json').read_text())
+    assert presence[schema + '/icon-theme'] and not presence[schema + '/font-name']

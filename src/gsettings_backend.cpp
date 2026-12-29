@@ -8,28 +8,42 @@
 #include <memory>
 
 namespace Adapter {
-struct SettingsKey {
+struct SettingsSchema {
   std::unique_ptr<GSettingsSchema, decltype(&g_settings_schema_unref)> schema{nullptr, g_settings_schema_unref};
   std::unique_ptr<GSettings, decltype(&g_object_unref)> settings{nullptr, g_object_unref};
+};
+struct SettingsKey {
+  GSettings* settings;
   QByteArray member;
 };
 
-std::optional<SettingsKey> schemaKey(const QString& target) {
+std::optional<SettingsKey> schemaKey(GSettingsBackend& backend, const QString& target) {
   const auto slash = target.indexOf('/');
   auto* source = g_settings_schema_source_get_default();
   if (slash < 1 || !source) return std::nullopt;
-  SettingsKey key;
-  key.schema.reset(g_settings_schema_source_lookup(source, target.left(slash).toUtf8().constData(), TRUE));
-  key.member = target.mid(slash + 1).toUtf8();
-  if (!key.schema || !g_settings_schema_has_key(key.schema.get(), key.member.constData())) return std::nullopt;
-  key.settings.reset(g_settings_new_full(key.schema.get(), nullptr, nullptr));
-  return key;
+  const auto name = target.left(slash);
+  auto& cached = backend.schemas[name];
+  if (!cached) {
+    cached = std::make_shared<SettingsSchema>();
+    cached->schema.reset(g_settings_schema_source_lookup(source, name.toUtf8().constData(), TRUE));
+    if (cached->schema && g_settings_schema_get_path(cached->schema.get())) {
+      cached->settings.reset(g_settings_new_full(cached->schema.get(), nullptr, nullptr));
+      g_settings_delay(cached->settings.get());
+    }
+  }
+  const auto member = target.mid(slash + 1).toUtf8();
+  if (!cached->settings || !g_settings_schema_has_key(cached->schema.get(), member.constData())) return std::nullopt;
+  const std::unique_ptr<GSettingsSchemaKey, decltype(&g_settings_schema_key_unref)> key(
+      g_settings_schema_get_key(cached->schema.get(), member.constData()), g_settings_schema_key_unref);
+  if (!g_variant_type_equal(g_settings_schema_key_get_value_type(key.get()), G_VARIANT_TYPE_STRING))
+    return std::nullopt;
+  return SettingsKey{cached->settings.get(), member};
 }
 
-ReadResult getGSetting(const QString& target, bool* userSet) {
-  const auto key = schemaKey(target);
+ReadResult GSettingsBackend::read(const QString& target, bool* userSet) {
+  const auto key = schemaKey(*this, target);
   if (!key) return std::unexpected(ReadError::Unavailable);
-  auto* settings = key->settings.get();
+  auto* settings = key->settings;
   const auto* member = key->member.constData();
   if (userSet) {
     const std::unique_ptr<GVariant, decltype(&g_variant_unref)> user(g_settings_get_user_value(settings, member),
@@ -40,27 +54,43 @@ ReadResult getGSetting(const QString& target, bool* userSet) {
   return QString::fromUtf8(value.get());
 }
 
-bool setGSetting(const QString& target, const std::optional<QString>& value) {
-  const auto key = schemaKey(target);
-  if (!key || !g_settings_is_writable(key->settings.get(), key->member.constData())) return false;
+bool GSettingsBackend::stage(const QString& target, const std::optional<QString>& value) {
+  const auto key = schemaKey(*this, target);
+  if (!key || !g_settings_is_writable(key->settings, key->member.constData())) return false;
   if (value) {
-    if (!g_settings_set_string(key->settings.get(), key->member.constData(), value->toUtf8().constData())) return false;
+    if (!g_settings_set_string(key->settings, key->member.constData(), value->toUtf8().constData())) return false;
   } else {
-    g_settings_reset(key->settings.get(), key->member.constData());
+    g_settings_reset(key->settings, key->member.constData());
   }
-  g_settings_sync();
-  bool present = false;
-  const auto actual = getGSetting(target, &present);
-  return actual && (value ? present && *actual == value : !present);
+  changes[target] = value;
+  return true;
 }
 
-bool applyGSettings(const AdapterOptions& options, const Tier1Projection& projection, QJsonObject& entries,
-                    QList<Output>& outputs, QList<Undo>& undo) {
+QStringList GSettingsBackend::commit() {
+  if (changes.isEmpty()) return {};
+  for (const auto& [name, schema] : schemas) {
+    if (schema->settings && g_settings_get_has_unapplied(schema->settings.get()))
+      g_settings_apply(schema->settings.get());
+  }
+  g_settings_sync();
+  QStringList failures;
+  for (auto it = changes.begin(); it != changes.end(); ++it) {
+    bool present = false;
+    const auto actual = read(it.key(), &present);
+    if (!actual || present != it.value().has_value() || (present && *actual != it.value())) failures.append(it.key());
+  }
+  changes.clear();
+  return failures;
+}
+
+bool applyGSettings(GSettingsBackend& backend, const AdapterOptions& options, const Tier1Projection& projection,
+                    QJsonObject& entries, QList<Output>& outputs, QList<Undo>& undo) {
+  QList<Undo> planned;
   for (const auto& [target_value, projected] : projection.gsettings) {
     const QString target = QString::fromStdString(target_value);
     const QString desired = QString::fromStdString(projected);
     bool present = false;
-    const auto result = getGSetting(target, &present);
+    const auto result = backend.read(target, &present);
     if (!result) {
       outputs.append(readFailure(target, result.error()));
       if (result.error() == ReadError::Unavailable) continue;
@@ -71,7 +101,7 @@ bool applyGSettings(const AdapterOptions& options, const Tier1Projection& projec
       outputs.append({.name = target, .status = "conflict", .mode = "live", .diagnostic = "custom setting preserved"});
       continue;
     }
-    if (*current != desired && !setGSetting(target, desired)) {
+    if (*current != desired && !backend.stage(target, desired)) {
       outputs.append({
           .name = target,
           .status = QStringLiteral("error"),
@@ -81,7 +111,7 @@ bool applyGSettings(const AdapterOptions& options, const Tier1Projection& projec
       return false;
     }
     if (*current != desired) {
-      undo.append(
+      planned.append(
           {.kind = Undo::Kind::GSettings, .target = target, .key = {}, .value = present ? current : std::nullopt});
     }
     const QJsonObject old = entries.value(target).toObject();
@@ -96,8 +126,17 @@ bool applyGSettings(const AdapterOptions& options, const Tier1Projection& projec
         .diagnostic = {},
     });
   }
-
-  return true;
+  const auto failures = backend.commit();
+  for (const auto& item : planned) {
+    if (failures.contains(item.target)) {
+      outputs.append({item.target, "error", "live", "GSettings write verification failed"});
+      bool present = false;
+      const auto actual = backend.read(item.target, &present);
+      if (actual && (present ? *actual : SettingValue{}) == item.value) continue;
+    }
+    undo.append(item);
+  }
+  return failures.isEmpty();
 }
 
 }  // namespace Adapter

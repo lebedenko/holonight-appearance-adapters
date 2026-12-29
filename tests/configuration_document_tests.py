@@ -151,3 +151,25 @@ with tempfile.TemporaryDirectory() as temporary:
     gtk.with_suffix('.ini.saved').rename(gtk)
     run('revert')
     assert not json.loads(state.read_text())['entries']
+
+    unusual = root / 'gtk-3.0-parent'
+    alternate = dict(env, XDG_CONFIG_HOME=str(unusual))
+    unusual_gtk = unusual / 'gtk-4.0/settings.ini'
+    unusual_gtk.parent.mkdir(parents=True)
+    content = '# keep\n[Settings]\nother=keep\n[Extra]\nx=y\n'
+    unusual_gtk.write_text(content)
+    unusual_gtk.chmod(0o640)
+    renames = root / "renames"
+    alternate.update(LD_PRELOAD=interposer, CA_TEST_RENAMES=str(renames))
+    run(environment=alternate)
+    assert renames.read_text().splitlines().count(str(unusual_gtk)) == 1
+    assert unusual_gtk.stat().st_mode & 0o777 == 0o640
+    assert json.loads(state.read_text())['entries']['gtk4/gtk-font-name']['target'] == str(unusual_gtk)
+    stamp = unusual_gtk.stat().st_mtime_ns
+    run(environment=alternate)
+    assert unusual_gtk.stat().st_mtime_ns == stamp
+    run('revert', environment=alternate)
+    assert unusual_gtk.read_text() == content
+    run(success=False, environment=dict(alternate, CA_TEST_EDIT_GTK=str(unusual_gtk)))
+    assert '# concurrent edit' in unusual_gtk.read_text()
+    assert 'gtk-font-name' not in unusual_gtk.read_text()

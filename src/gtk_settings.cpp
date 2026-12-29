@@ -5,118 +5,92 @@
 #include <QSaveFile>
 
 namespace Adapter {
-ReadResult iniValue(const QString& path, const QString& key) {
-  const auto text = readText(path);
-  if (!text || !*text) return text;
+GtkDocument::GtkDocument(const QString& path) : source(readText(path)), permissions(QFile::permissions(path)) {
+  if (!source || !*source) return;
+  lines = (*source)->split('\n');
   bool settings = false;
-  for (const auto& line : (*text)->split('\n')) {
-    if (line.trimmed().startsWith('[') && !line.trimmed().endsWith(']'))
-      return std::unexpected(ReadError::InvalidFormat);
-    const QString trimmed = line.trimmed();
-    if (trimmed.startsWith(u'[') && trimmed.endsWith(u']')) {
-      settings = trimmed == QStringLiteral("[Settings]");
-    } else if (settings) {
-      const qsizetype equals = line.indexOf(u'=');
-      if (equals >= 0 && line.left(equals).trimmed() == key) {
-        return line.mid(equals + 1).trimmed();
-      }
+  for (qsizetype i = 0; i < lines.size(); ++i) {
+    const auto line = lines.at(i).trimmed();
+    if (line.isEmpty() || line.startsWith('#') || line.startsWith(';')) continue;
+    if (line.startsWith('[') && line.endsWith(']')) {
+      settings = line == "[Settings]";
+      if (settings) insertion = i + 1;
+      continue;
+    }
+    const auto equals = line.indexOf('=');
+    if (line.startsWith('[') || equals < 1) {
+      source = std::unexpected(ReadError::InvalidFormat);
+      return;
+    }
+    if (settings) {
+      positions.insert(line.left(equals).trimmed(), i);
+      insertion = i + 1;
     }
   }
-  return std::nullopt;
 }
 
-bool setIniValue(const QString& path, const QString& key, const std::optional<QString>& value) {
-  QFile input(path);
-  QByteArray contents;
-  QFileDevice::Permissions permissions{};
-  if (input.exists()) {
-    permissions = input.permissions();
-    if (!input.open(QIODevice::ReadOnly)) {
-      return false;
-    }
-    contents = input.readAll();
-  }
-  QList<QByteArray> lines = contents.split('\n');
-  bool settings = false;
-  bool section_found = false;
-  bool changed = false;
-  bool key_found = false;
-  qsizetype insert_at = lines.size();
-  for (qsizetype index = 0; index < lines.size(); ++index) {
-    const QString line = QString::fromUtf8(lines[index]);
-    const QString trimmed = line.trimmed();
-    if (trimmed.startsWith(u'[') && trimmed.endsWith(u']')) {
-      if (settings && insert_at == lines.size()) {
-        insert_at = index;
-      }
-      settings = trimmed == QStringLiteral("[Settings]");
-      section_found = section_found || settings;
+ReadResult GtkDocument::value(const QString& key) const {
+  if (!source) return std::unexpected(source.error());
+  const auto pos = positions.constFind(key);
+  if (pos == positions.cend()) return std::nullopt;
+  return lines.at(*pos).section('=', 1).trimmed();
+}
+
+bool GtkDocument::commit(const QString& path) const {
+  if (changes.isEmpty()) return true;
+  if (!source || !QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+  auto result = lines;
+  QStringList added;
+  QList<qsizetype> removed;
+  for (auto it = changes.begin(); it != changes.end(); ++it) {
+    const auto index = positions.value(it.key(), -1);
+    if (!it.value()) {
+      if (index >= 0) removed.append(index);
       continue;
     }
-    if (!settings) {
-      continue;
-    }
-    const qsizetype equals = line.indexOf(u'=');
-    if (equals < 0 || line.left(equals).trimmed() != key) {
-      continue;
-    }
-    key_found = true;
-    if (value) {
-      const QByteArray replacement = (key + u'=' + *value).toUtf8();
-      changed = lines[index] != replacement;
-      lines[index] = replacement;
-    } else {
-      lines.removeAt(index);
-      changed = true;
-    }
-    break;
+    const auto line = it.key() + '=' + *it.value();
+    if (index < 0)
+      added.append(line);
+    else
+      result[index] = line;
   }
-  if (!key_found && value) {
-    if (!section_found) {
-      if (!lines.isEmpty() && !lines.last().isEmpty()) {
-        lines.append(QByteArray{});
-      }
-      lines.append("[Settings]");
-      insert_at = lines.size();
-    }
-    lines.insert(insert_at, (key + u'=' + *value).toUtf8());
-    changed = true;
+  if (!added.isEmpty()) {
+    if (insertion < 0) {
+      if (!result.isEmpty() && !result.last().isEmpty()) result.append(QString{});
+      result.append("[Settings]");
+      result.append(added);
+    } else
+      result.insert(insertion, added.join('\n'));
   }
-  if (!changed) {
-    return true;
-  }
-  if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
-    return false;
-  }
+  std::ranges::sort(removed, std::greater{});
+  for (const auto index : removed) result.removeAt(index);
+  auto bytes = result.join('\n').toUtf8();
+  if (!bytes.endsWith('\n')) bytes.append('\n');
   QSaveFile output(path);
-  if (!output.open(QIODevice::WriteOnly)) {
+  if (!output.open(QIODevice::WriteOnly) || (*source && !output.setPermissions(permissions)) ||
+      output.write(bytes) != bytes.size())
     return false;
-  }
-  if (permissions != QFileDevice::Permissions{}) {
-    output.setPermissions(permissions);
-  }
-  QByteArray updated = lines.join('\n');
-  if (!updated.endsWith('\n')) {
-    updated.append('\n');
-  }
-  if (output.write(updated) != updated.size()) {
-    return false;
-  }
-  return output.commit();
+  return readText(path) == source && QFile::permissions(path) == permissions && output.commit();
 }
 
 bool applyGtkSettings(const AdapterOptions& options, const Tier1Projection& projection, QJsonObject& entries,
                       QList<Output>& outputs, QList<Undo>& undo) {
-  const QList<std::pair<QString, const std::map<std::string, std::string>*>> gtk{
-      {configHome() + QStringLiteral("/gtk-3.0/settings.ini"), &projection.gtk3_settings},
-      {configHome() + QStringLiteral("/gtk-4.0/settings.ini"), &projection.gtk4_settings},
+  struct Projection {
+    QString major;
+    QString path;
+    const std::map<std::string, std::string>* values;
   };
-  for (const auto& [path, values] : gtk) {
-    const QString major = path.contains(QStringLiteral("gtk-3.0")) ? QStringLiteral("gtk3") : QStringLiteral("gtk4");
+  const QList<Projection> gtk{
+      {"gtk3", configHome() + QStringLiteral("/gtk-3.0/settings.ini"), &projection.gtk3_settings},
+      {"gtk4", configHome() + QStringLiteral("/gtk-4.0/settings.ini"), &projection.gtk4_settings},
+  };
+  for (const auto& [major, path, values] : gtk) {
+    GtkDocument document(path);
+    QList<Undo> planned;
     for (const auto& [key_value, projected] : *values) {
       const QString key = QString::fromStdString(key_value);
       const QString desired = QString::fromStdString(projected);
-      const auto result = iniValue(path, key);
+      const auto result = document.value(key);
       if (!result) {
         outputs.append(readFailure(major + '/' + key, result.error()));
         if (result.error() == ReadError::Unavailable) continue;
@@ -134,17 +108,9 @@ bool applyGtkSettings(const AdapterOptions& options, const Tier1Projection& proj
         });
         continue;
       }
-      if (!setIniValue(path, key, desired)) {
-        outputs.append({
-            .name = major + u'/' + key,
-            .status = QStringLiteral("error"),
-            .mode = QStringLiteral("relaunch"),
-            .diagnostic = QStringLiteral("GTK settings file could not be updated atomically"),
-        });
-        return false;
-      }
-      if (current != std::optional<QString>(desired)) {
-        undo.append({.kind = Undo::Kind::Gtk, .target = path, .key = key, .value = current});
+      if (current != desired) {
+        document.changes[key] = desired;
+        planned.append({Undo::Kind::Gtk, path, key, current});
       }
       const QString output_id = major + u'/' + key;
       const QJsonObject old = entries.value(output_id).toObject();
@@ -157,6 +123,11 @@ bool applyGtkSettings(const AdapterOptions& options, const Tier1Projection& proj
           .diagnostic = {},
       });
     }
+    if (!document.commit(path)) {
+      outputs.append({major, "error", "relaunch", "GTK settings changed externally or could not be saved"});
+      return false;
+    }
+    undo.append(planned);
   }
 
   return true;

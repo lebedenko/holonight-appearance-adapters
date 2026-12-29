@@ -5,10 +5,13 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 
 namespace {
 void changeDocument(const char* destination, int result) {
   static bool changed = false;
+  if (const auto* log = std::getenv("CA_TEST_RENAMES"); log && result == 0)
+    std::ofstream(log, std::ios::app) << destination << "\n";
   const auto* state = std::getenv("CA_TEST_STATE_PATH");
   const auto* appearance = std::getenv("CA_TEST_APPEARANCE_PATH");
   if (result != 0 || changed || state == nullptr || appearance == nullptr || std::strcmp(destination, state) != 0) {
@@ -60,4 +63,12 @@ extern "C" int renameat2(int __oldfd, const char* __old, int __newfd, const char
       __oldfd, __old, __newfd, __new, __flags);
   changeDocument(__new, result);
   return result;
+}
+
+extern "C" int statx(int __dirfd, const char* __path, int __flags, unsigned int __mask, struct statx* __buf) noexcept {
+  static int reads = 0;
+  if (const auto* path = std::getenv("CA_TEST_EDIT_GTK"); path && std::strcmp(path, __path) == 0 && ++reads == 2)
+    std::ofstream(path, std::ios::app) << "# concurrent edit\n";
+  return next<int (*)(int, const char*, int, unsigned int, struct statx*)>("statx")(__dirfd, __path, __flags, __mask,
+                                                                                    __buf);
 }

@@ -45,7 +45,7 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
   return LoadedAppearance{*parsed.value, std::move(input)};
 }
 
-[[nodiscard]] bool restoreOne(const Undo& item) {
+[[nodiscard]] bool restoreOne(DesktopSettings& settings, const Undo& item) {
   switch (item.kind) {
     case Undo::Kind::File:
       return setFileValue(item.target, item.value);
@@ -54,7 +54,8 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
     case Undo::Kind::LabwcFont:
       return setLabwcFontValue(item.target, item.key, item.value);
     case Undo::Kind::Gtk:
-      return setIniValue(item.target, item.key, item.value);
+      settings.gtk(item.target).changes[item.key] = item.value;
+      return true;
     case Undo::Kind::Kde:
       return setKdeValue(item.target, item.key, item.value);
     case Undo::Kind::GSettings:
@@ -63,11 +64,24 @@ std::expected<LoadedAppearance, Diagnostic> loadSnapshot(const QString& path) {
   return false;
 }
 
+[[nodiscard]] QList<Undo> flushSettings(DesktopSettings& settings, const QList<Undo>& undo) {
+  QList<Undo> failed;
+  for (const auto& [path, doc] : settings.documents) {
+    if (!doc.commit(path)) {
+      for (const auto& item : undo)
+        if (item.kind == Undo::Kind::Gtk && item.target == path) failed.append(item);
+    }
+  }
+  return failed;
+}
+
 [[nodiscard]] QList<Undo> restoreUndo(const QList<Undo>& undo) {
+  DesktopSettings settings;
   QList<Undo> failed;
   for (const auto& item : std::views::reverse(undo)) {
-    if (!restoreOne(item)) failed.append(item);
+    if (!restoreOne(settings, item)) failed.append(item);
   }
+  failed.append(flushSettings(settings, undo));
   return failed;
 }
 
@@ -259,7 +273,7 @@ int apply(const AdapterOptions& options, const QString& appearance, const QStrin
   return respond(context, QStringLiteral("apply"), outputs);
 }
 
-ReadResult entryCurrent(const QJsonObject& entry, bool* present = nullptr) {
+ReadResult entryCurrent(DesktopSettings& settings, const QJsonObject& entry, bool* present = nullptr) {
   const QString kind = entry.value(QStringLiteral("kind")).toString();
   const QString target = entry.value(QStringLiteral("target")).toString();
   const QString key = entry.value(QStringLiteral("key")).toString();
@@ -267,7 +281,7 @@ ReadResult entryCurrent(const QJsonObject& entry, bool* present = nullptr) {
     return labwcCurrent(entry);
   }
   if (kind == QStringLiteral("gtk")) {
-    return iniValue(target, key);
+    return settings.gtk(target).value(key);
   }
   if (kind == QStringLiteral("kde")) {
     return kdeValue(target, key);
@@ -275,7 +289,7 @@ ReadResult entryCurrent(const QJsonObject& entry, bool* present = nullptr) {
   return getGSetting(target, present);
 }
 
-bool setEntryValue(const QJsonObject& entry, const std::optional<QString>& value) {
+bool setEntryValue(DesktopSettings& settings, const QJsonObject& entry, const std::optional<QString>& value) {
   const QString kind = entry.value(QStringLiteral("kind")).toString();
   const QString target = entry.value(QStringLiteral("target")).toString();
   const QString key = entry.value(QStringLiteral("key")).toString();
@@ -283,7 +297,8 @@ bool setEntryValue(const QJsonObject& entry, const std::optional<QString>& value
     return labwcSet(entry, value);
   }
   if (kind == QStringLiteral("gtk")) {
-    return setIniValue(target, key, value);
+    settings.gtk(target).changes[key] = value;
+    return true;
   }
   if (kind == QStringLiteral("kde")) {
     return setKdeValue(target, key, value);
@@ -342,10 +357,11 @@ QMap<QString, QByteArray> labwcStatusFiles(const AdapterOptions& options, const 
   return labwcFiles;
 }
 
-Output statusEntry(const AdapterOptions& options, const QString& name, const QJsonObject& entry, bool selected,
-                   const std::optional<Snapshot>& snapshot, const std::map<QString, QString>& expected) {
+Output statusEntry(DesktopSettings& settings, const AdapterOptions& options, const QString& name,
+                   const QJsonObject& entry, bool selected, const std::optional<Snapshot>& snapshot,
+                   const std::map<QString, QString>& expected) {
   const QString kind = entry.value(QStringLiteral("kind")).toString();
-  const auto result = entryCurrent(entry);
+  const auto result = entryCurrent(settings, entry);
   if (!result) {
     return readFailure(name, result.error());
   }
@@ -434,6 +450,7 @@ int status(const AdapterOptions& options, const std::optional<QString>& appearan
         .diagnostic = "synchronized theme has not been applied; installed fallback may be in use",
     });
   }
+  DesktopSettings settings;
   const QJsonObject entries = state->value(QStringLiteral("entries")).toObject();
   for (auto iterator = entries.begin(); iterator != entries.end(); ++iterator) {
     const QJsonObject entry = iterator.value().toObject();
@@ -441,7 +458,7 @@ int status(const AdapterOptions& options, const std::optional<QString>& appearan
       continue;
     }
     if (managedLabwc() && iterator.key().startsWith("labwc/") && (!selected || entry["kind"] != "labwc-file")) continue;
-    outputs.append(statusEntry(options, iterator.key(), entry, selected, snapshot, expected));
+    outputs.append(statusEntry(settings, options, iterator.key(), entry, selected, snapshot, expected));
   }
   if (outputs.isEmpty()) {
     outputs.append({
@@ -463,14 +480,14 @@ int status(const AdapterOptions& options, const std::optional<QString>& appearan
                  std::ranges::any_of(outputs, [](const Output& out) { return out.status == "error"; }));
 }
 
-void revertEntry(const QString& name, const QJsonObject& entry, QJsonObject& remaining, QList<Output>& outputs,
-                 QList<Undo>& undo) {
+void revertEntry(DesktopSettings& settings, const QString& name, const QJsonObject& entry, QJsonObject& remaining,
+                 QList<Output>& outputs, QList<Undo>& undo) {
   const QString kind = entry.value(QStringLiteral("kind")).toString();
   const QString target = entry.value(QStringLiteral("target")).toString();
   const QString key = entry.value(QStringLiteral("key")).toString();
   const QString last = entry.value(QStringLiteral("last")).toString();
   bool present = true;
-  const auto result = entryCurrent(entry, &present);
+  const auto result = entryCurrent(settings, entry, &present);
   if (!result) {
     remaining[name] = entry;
     outputs.append(readFailure(name, result.error()));
@@ -500,7 +517,7 @@ void revertEntry(const QString& name, const QJsonObject& entry, QJsonObject& rem
   const QJsonValue original_json = entry.value(QStringLiteral("original"));
   const std::optional<QString> original =
       original_json.isNull() ? std::nullopt : std::optional<QString>(original_json.toString());
-  const bool written = setEntryValue(entry, original);
+  const bool written = setEntryValue(settings, entry, original);
   if (!written) {
     remaining[name] = entry;
     outputs.append({
@@ -539,13 +556,25 @@ int revert(const AdapterOptions& options) {
   const QString operation = "revert";
   Transaction transaction{options, operation, *state, remaining, outputs};
   auto& undo = transaction.undo;
+  DesktopSettings settings;
   const QJsonObject entries = state->value(QStringLiteral("entries")).toObject();
   for (auto iterator = entries.begin(); iterator != entries.end(); ++iterator) {
     const QJsonObject entry = iterator.value().toObject();
     if (entry.isEmpty()) {
       continue;
     }
-    revertEntry(iterator.key(), entry, remaining, outputs, undo);
+    revertEntry(settings, iterator.key(), entry, remaining, outputs, undo);
+  }
+  for (const auto& failed : flushSettings(settings, undo)) {
+    for (auto& output : outputs) {
+      const auto entry = entries[output.name].toObject();
+      if (entry["target"].toString() == failed.target && entry["key"].toString() == failed.key) {
+        output.status = "error";
+        output.diagnostic = "failed to commit restored settings";
+        remaining[output.name] = entry;
+      }
+    }
+    undo.removeIf([&failed](const Undo& item) { return item.target == failed.target && item.key == failed.key; });
   }
   QJsonObject updated{
       {QStringLiteral("protocol_version"), kProtocolVersion},

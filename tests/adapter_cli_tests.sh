@@ -3,8 +3,12 @@ set -eu
 
 adapter=$1
 kconfig=$2
-root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+root=${3:-$(mktemp -d)}
+if [ "$#" = 2 ]; then trap 'rm -rf "$root"' EXIT; fi
+if [ "$#" = 2 ]; then
+  python3 "$(dirname "$0")/desktop_environment.py" "$root" "$0" "$@" "$root"
+  exit
+fi
 mkdir -p "$root/config/gtk-3.0" "$root/config/gtk-4.0" "$root/state"
 appearance="$root/appearance.toml"
 cat >"$appearance" <<'EOF'

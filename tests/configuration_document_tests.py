@@ -4,6 +4,7 @@
 """Sparse appearance compatibility and deterministic external-edit isolation."""
 import json
 import os
+from desktop_environment import isolated
 from pathlib import Path
 import subprocess
 import sys
@@ -14,9 +15,7 @@ kconfig = kconfig == "ON"
 with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary)
     appearance = root / 'appearance.toml'
-    env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'),
-               XDG_STATE_HOME=str(root / 'state'), XDG_DATA_HOME=str(root / 'data'),
-               XDG_CONFIG_DIRS=str(root / 'system'), GSETTINGS_BACKEND='keyfile', LABWC_PID='', HOLONIGHT_LABWC_CONFIG_DIR='')
+    env = isolated(root)
 
     def run(operation='apply', success=True, environment=None):
         result = subprocess.run([adapter, operation, '--appearance', str(appearance), '--json'],

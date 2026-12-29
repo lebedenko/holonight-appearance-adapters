@@ -5,6 +5,7 @@
 import concurrent.futures
 import json
 import os
+from desktop_environment import isolated
 from pathlib import Path
 import subprocess
 import shutil
@@ -16,11 +17,7 @@ import xml.etree.ElementTree as ET
 adapter = sys.argv[1]
 with tempfile.TemporaryDirectory() as temporary:
     root = Path(temporary)
-    env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'),
-               XDG_DATA_HOME=str(root / 'data'), XDG_STATE_HOME=str(root / 'state'),
-               XDG_CONFIG_DIRS=str(root / 'system'), GSETTINGS_BACKEND='keyfile', LABWC_PID='', HOLONIGHT_LABWC_CONFIG_DIR=str(root / 'custom'))
-    for key in ('HOLONIGHT_LABWC_EFFECTIVE_CONFIG', 'HOLONIGHT_SESSION_READY', 'HOLONIGHT_SESSION_MODE', 'HOLONIGHT_SESSION_RUN_DIR', 'HOLONIGHT_LABWC_PACKAGED_CONFIG_DIR'):
-        env.pop(key, None)
+    env = dict(isolated(root), HOLONIGHT_LABWC_CONFIG_DIR=str(root / "custom"))
     tools = root / 'bin'
     tools.mkdir()
     systemctl = tools / 'systemctl'

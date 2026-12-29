@@ -437,19 +437,21 @@ QMap<QString, QString> labwcExpected(const QString& appearance, QMap<QString, QB
 }
 
 QString labwcRecoveryPath() { return statePath() + ".labwc-recovery.json"; }
-void finishLabwcRecovery() {
+[[nodiscard]] bool finishLabwcRecovery() {
   const auto journal = readJsonObject(labwcRecoveryPath());
-  if (journal && !journal->isEmpty()) {
-    const QString backup = journal->value("backup").toString();
-    const QString stage = journal->value("stage").toString();
-    if (!backup.isEmpty()) {
-      QDir(backup).removeRecursively();
-    }
-    if (!stage.isEmpty()) {
-      QDir(stage).removeRecursively();
-    }
+  if (!journal) return false;
+  if (journal->isEmpty()) return !QFileInfo::exists(labwcRecoveryPath());
+  const auto directory = journal->value("directory").toString();
+  const auto backup = journal->value("backup").toString();
+  if (!backup.isEmpty() && QDir(backup).exists() && !QDir(directory).exists()) return false;
+  for (const auto& key : {"stage", "backup"}) {
+    const auto path = journal->value(key).toString();
+    if (path.isEmpty()) continue;
+    if (QFileInfo(path).isSymLink() ||
+        (QFileInfo::exists(path) && (!QFileInfo(path).isDir() || !QDir(path).removeRecursively())))
+      return false;
   }
-  QFile::remove(labwcRecoveryPath());
+  return QFile::remove(labwcRecoveryPath());
 }
 bool recoverLabwc() {
   const auto journal = readJsonObject(labwcRecoveryPath());
@@ -474,7 +476,8 @@ bool recoverLabwc() {
   if (!committed) {
     const QString directory = journal->value("directory").toString();
     const QString backup = journal->value("backup").toString();
-    if (!QDir(directory).exists() && QDir(backup).exists() && !QDir().rename(backup, directory)) {
+    if (!backup.isEmpty() && !directory.isEmpty() && !QDir(directory).exists() && QDir(backup).exists() &&
+        !QDir().rename(backup, directory)) {
       return false;
     }
     const auto before = journal->value("before").toObject();
@@ -493,8 +496,7 @@ bool recoverLabwc() {
       }
     }
   }
-  finishLabwcRecovery();
-  return true;
+  return finishLabwcRecovery();
 }
 bool isInstalledLabwcFallback(const QString& directory) {
   // A user-prefix installation can occupy the synchronized path. Recognize only
@@ -556,7 +558,7 @@ bool stageLabwcFiles(const QString& directory, const QMap<QString, QByteArray>& 
   }
   return true;
 }
-bool commitLabwcFiles(const QString& directory, const QString& configPath, const QMap<QString, QString>& expected,
+bool commitLabwcFiles(const QString& directory, const QList<Undo>& planned, QList<Undo>& undo,
                       const QJsonObject& before, const QJsonObject& intended, QTemporaryDir& stage) {
   const QString backup = stage.path() + "-previous";
   if (!writeJsonObject(labwcRecoveryPath(), {
@@ -568,28 +570,27 @@ bool commitLabwcFiles(const QString& directory, const QString& configPath, const
                                             })) {
     return false;
   }
+  stage.setAutoRemove(false);
   const bool exists = QDir(directory).exists();
   if (exists && !QDir().rename(directory, backup)) {
     return false;
   }
   if (!QDir().rename(stage.path(), directory)) {
-    if (exists) {
-      QDir().rename(backup, directory);
-    }
+    if (exists && !QDir().rename(backup, directory)) return false;
     return false;
   }
-  stage.setAutoRemove(false);
-
-  for (auto it = expected.begin(); it != expected.end(); ++it) {
-    if (it.key().startsWith("labwc/font/") && !setLabwcFontValue(configPath, it.key().mid(11), it.value())) {
-      return false;
-    }
+  for (const auto& item : planned) {
+    if (item.kind == Undo::Kind::File) undo.append(item);
   }
   for (auto it = intended.begin(); it != intended.end(); ++it) {
     const auto entry = it.value().toObject();
-    if (entry["kind"] == "labwc-override" && !labwcSet(entry, entry["last"].toString())) {
-      return false;
-    }
+    if (entry["kind"] == "labwc-file") continue;
+    const auto found = std::ranges::find_if(planned, [&entry](const Undo& item) {
+      return item.target == entry["target"].toString() && item.key == entry["key"].toString();
+    });
+    if (found == planned.end()) continue;
+    if (!labwcSet(entry, entry["last"].toString())) return false;
+    undo.append(*found);
   }
   return true;
 }
@@ -739,8 +740,9 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
   }
   QJsonObject before;
   QJsonObject intended;
-  bool changed = recordLabwcChanges(expected, directory, configPath, entries, undo, before, intended);
-  if (!assetsOnly && !recordLabwcOverride(assetsOwned, files, entries, outputs, undo, before, intended, changed)) {
+  QList<Undo> planned;
+  bool changed = recordLabwcChanges(expected, directory, configPath, entries, planned, before, intended);
+  if (!assetsOnly && !recordLabwcOverride(assetsOwned, files, entries, outputs, planned, before, intended, changed)) {
     return false;
   }
   if (changed) {
@@ -752,7 +754,7 @@ bool applyLabwc(const Holonight::ResolvedAppearance& appearance, QJsonObject& en
       entries[it.key()] = entry;
     }
   }
-  if (changed && !commitLabwcFiles(directory, configPath, expected, before, intended, stage)) {
+  if (changed && !commitLabwcFiles(directory, planned, undo, before, intended, stage)) {
     return false;
   }
   outputs.append(

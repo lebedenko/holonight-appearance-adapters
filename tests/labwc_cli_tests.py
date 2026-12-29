@@ -28,6 +28,9 @@ case "$*" in
     printf 'ActiveState=%s\nMainPID=%s\n' "${TEST_ACTIVE:-inactive}" "${TEST_MAIN_PID:-0}" ;;
   "--user reload wayland-wm@labwc.service")
     printf 'reload\n' >> "$TEST_RELOAD_LOG"
+    if [ -n "$TEST_EDIT" ]; then
+      test -f "$TEST_JOURNAL" && echo '# external' >> "$TEST_EDIT"
+    fi
     exit "${TEST_RELOAD_STATUS:-0}" ;;
   *) exit 99 ;;
 esac
@@ -299,6 +302,13 @@ esac
     assert result['labwc/theme']['status'] == 'applied'
     assert 'reload failed' in result['labwc/reload']['diagnostic']
     assert reload_log.read_text() == 'reload\nreload\n'
+    journal = root / 'state/holonight/appearance-adapters.json.labwc-recovery.json'
+    before = (theme / 'themerc').read_bytes()
+    appearance.write_text(alternate)
+    result = run(check=False, environment=dict(managed, TEST_EDIT=str(appearance), TEST_JOURNAL=str(journal)))
+    assert result['canonical']['status'] == 'error' and '# external' in appearance.read_text()
+    assert not journal.exists() and (theme / 'themerc').read_bytes() == before
+    appearance.write_text(fixture)
     # A changed title font is preserved and blocks a complete labwc update.
     rc.write_text(rc.read_text().replace('Inter', 'External'))
     assert run()['labwc/font/ActiveWindow/name']['status'] == 'conflict'
@@ -329,7 +339,7 @@ esac
     try:
         titlebar(':', environment=dict(env, HOLONIGHT_LABWC_CONFIG_DIR=str(locked_config)), target=locked_rc, ok=False)
         result = subprocess.run([adapter, 'apply', '--appearance', str(appearance), '--labwc-config', str(locked_config), '--json'], env=font_env, capture_output=True, text=True)
-        assert result.returncode == 1 and 'transaction rolled back' in result.stdout
+        assert result.returncode == 1 and 'labwc update failed' in result.stdout and 'rollback/' not in result.stdout
         assert locked_rc.read_text() == original
         assert not (root / 'font-failure-data/themes/HoloNight/labwc/themerc').exists()
         assert (root / 'config/gtk-3.0/settings.ini').read_bytes() == before
@@ -359,6 +369,14 @@ esac
     journal.write_text(json.dumps({'entries': {'labwc/overrides/appearance': override_entry}, 'before': {'labwc/overrides/appearance': override_entry}}))
     run('status', environment=recovery_env)
     assert override.read_text() == 'unrelated: keep\n' and not journal.exists()
+    blocked = root / 'blocked-stage'
+    blocked.write_text('external')
+    journal.write_text(json.dumps({'stage': str(blocked), 'entries': {}, 'before': {}}))
+    assert run('status', check=False, environment=recovery_env)['labwc/recovery']['status'] == 'error'
+    assert journal.exists() and blocked.read_text() == 'external'
+    blocked.unlink()
+    run('status', environment=recovery_env)
+    assert not journal.exists()
     # Standard XDG search can select a system rc.xml, without creating user rc.xml.
     system = root / 'system/labwc'
     system.mkdir(parents=True)

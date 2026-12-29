@@ -563,8 +563,11 @@ struct Transaction {
                                          : !published || (existed ? writeJsonObject(statePath(), previous)
                                                                   : QFile::remove(statePath()));
     if (!saved) outputs.append({"state", "error", "live", "failed to persist rollback ownership"});
-    const bool complete = failed.isEmpty() && saved;
-    if (complete) finishLabwcRecovery();
+    bool complete = failed.isEmpty() && saved;
+    if (complete && !finishLabwcRecovery()) {
+      outputs.append({"labwc/recovery", "error", "live", "rollback cleanup incomplete; journal retained"});
+      complete = false;
+    }
     if (reload)
       outputs.append({"labwc/rollback", complete ? "restored" : "error", "live",
                       complete ? "Reload failed. Restored the previous projection."
@@ -940,8 +943,11 @@ int apply(const QString& appearance, const QString& operation) {
     if (!render || qEnvironmentVariableIsSet("LABWC_PID")) reloadLabwc(outputs);
   }
   if (requireReload && !reloaded) return transaction.abort(true);
-  finishLabwcRecovery();
   if (!canonicalCurrent(appearance, input)) return transaction.sourceChanged();
+  if (!finishLabwcRecovery()) {
+    outputs.append({"labwc/recovery", "error", "live", "cleanup incomplete; journal retained"});
+    return respond(operation, outputs, true);
+  }
   if (render) return respond(operation, outputs);
   outputs.append({
       .name = QStringLiteral("portal"),

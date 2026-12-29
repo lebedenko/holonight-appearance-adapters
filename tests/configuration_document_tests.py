@@ -131,3 +131,23 @@ with tempfile.TemporaryDirectory() as temporary:
             'original': None, 'last': 'managed'}}}))
         assert run('revert')['degraded']
         assert 'kde/General/font' in json.loads(state.read_text())['entries']
+
+    state.write_text('{"entries":{}}')
+    run()
+    published = state.read_bytes()
+    saved = gtk.read_bytes()
+    failure = dict(env, LD_PRELOAD=interposer, CA_TEST_FAIL_RENAME=str(state))
+    result = run('revert', success=False, environment=failure)
+    assert any(item['name'] == 'state' for item in result['outputs'])
+    assert state.read_bytes() == published
+    assert sorted(gtk.read_bytes().split()) == sorted(saved.split())
+    run('revert')
+    result = run(success=False, environment=dict(env, LD_PRELOAD=interposer, CA_TEST_STATE_PATH=str(state),
+                 CA_TEST_APPEARANCE_PATH=str(appearance), CA_TEST_BLOCK_ROLLBACK=str(gtk)))
+    failures = [item for item in result['outputs'] if item['name'].startswith('rollback/')]
+    retained = json.loads(state.read_text())['entries']
+    assert len(failures) == len(retained) == 4
+    gtk.rmdir()
+    gtk.with_suffix('.ini.saved').rename(gtk)
+    run('revert')
+    assert not json.loads(state.read_text())['entries']

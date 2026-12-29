@@ -15,6 +15,10 @@ void changeDocument(const char* destination, int result) {
     return;
   }
   changed = true;
+  if (const auto* path = std::getenv("CA_TEST_BLOCK_ROLLBACK")) {
+    std::filesystem::rename(path, std::string(path) + ".saved");
+    std::filesystem::create_directory(path);
+  }
   if (const auto* target = std::getenv("CA_TEST_RETARGET")) {
     std::filesystem::remove(appearance);
     std::filesystem::create_symlink(target, appearance);
@@ -22,6 +26,12 @@ void changeDocument(const char* destination, int result) {
   }
   std::ofstream file{appearance};
   file << "version=2\n[theme]\nscheme='holonight-light' # external writer\n";
+}
+bool rejectRename(const char* destination) {
+  const auto* target = std::getenv("CA_TEST_FAIL_RENAME");
+  if (!target || std::strcmp(target, destination) != 0) return false;
+  errno = EACCES;
+  return true;
 }
 template <typename Function>
 Function next(const char* name) {
@@ -32,17 +42,20 @@ Function next(const char* name) {
 }  // namespace
 // Parameter names match the libc declarations for these interposed symbols.
 extern "C" int rename(const char* __old, const char* __new) noexcept {
+  if (rejectRename(__new)) return -1;
   const auto result = next<int (*)(const char*, const char*)>("rename")(__old, __new);
   changeDocument(__new, result);
   return result;
 }
 extern "C" int renameat(int __oldfd, const char* __old, int __newfd, const char* __new) noexcept {
+  if (rejectRename(__new)) return -1;
   const auto result = next<int (*)(int, const char*, int, const char*)>("renameat")(__oldfd, __old, __newfd, __new);
   changeDocument(__new, result);
   return result;
 }
 extern "C" int renameat2(int __oldfd, const char* __old, int __newfd, const char* __new,
                          unsigned int __flags) noexcept {
+  if (rejectRename(__new)) return -1;
   const auto result = next<int (*)(int, const char*, int, const char*, unsigned int)>("renameat2")(
       __oldfd, __old, __newfd, __new, __flags);
   changeDocument(__new, result);

@@ -343,61 +343,50 @@ std::map<QString, QString> kdeProjection(const Snapshot& snapshot) {
   };
 }
 
-std::optional<QString> schemaKey(const QString& key, GSettingsSchema** schema_out) {
-  const qsizetype slash = key.indexOf(u'/');
-  if (slash < 1) {
-    return std::nullopt;
-  }
-  GSettingsSchemaSource* source = g_settings_schema_source_get_default();
-  if (source == nullptr) {
-    return std::nullopt;
-  }
-  const QByteArray schema_name = key.left(slash).toUtf8();
-  GSettingsSchema* schema = g_settings_schema_source_lookup(source, schema_name.constData(), TRUE);
-  if (schema == nullptr) {
-    return std::nullopt;
-  }
-  const QByteArray member = key.mid(slash + 1).toUtf8();
-  if (g_settings_schema_has_key(schema, member.constData()) == 0) {
-    g_settings_schema_unref(schema);
-    return std::nullopt;
-  }
-  *schema_out = schema;
-  return QString::fromUtf8(member);
+struct SettingsKey {
+  std::unique_ptr<GSettingsSchema, decltype(&g_settings_schema_unref)> schema{nullptr, g_settings_schema_unref};
+  std::unique_ptr<GSettings, decltype(&g_object_unref)> settings{nullptr, g_object_unref};
+  QByteArray member;
+};
+
+std::optional<SettingsKey> schemaKey(const QString& target) {
+  const auto slash = target.indexOf('/');
+  auto* source = g_settings_schema_source_get_default();
+  if (slash < 1 || !source) return std::nullopt;
+  SettingsKey key;
+  key.schema.reset(g_settings_schema_source_lookup(source, target.left(slash).toUtf8().constData(), TRUE));
+  key.member = target.mid(slash + 1).toUtf8();
+  if (!key.schema || !g_settings_schema_has_key(key.schema.get(), key.member.constData())) return std::nullopt;
+  key.settings.reset(g_settings_new_full(key.schema.get(), nullptr, nullptr));
+  return key;
 }
 
-std::optional<QString> getGSetting(const QString& target) {
-  GSettingsSchema* schema = nullptr;
-  const auto key = schemaKey(target, &schema);
-  if (!key) {
-    return std::nullopt;
+std::optional<QString> getGSetting(const QString& target, bool* userSet = nullptr) {
+  const auto key = schemaKey(target);
+  if (!key) return std::nullopt;
+  auto* settings = key->settings.get();
+  const auto* member = key->member.constData();
+  if (userSet) {
+    const std::unique_ptr<GVariant, decltype(&g_variant_unref)> user(g_settings_get_user_value(settings, member),
+                                                                     g_variant_unref);
+    *userSet = user != nullptr;
   }
-  GSettings* settings = g_settings_new_full(schema, nullptr, nullptr);
-  GVariant* value = g_settings_get_value(settings, key->toUtf8().constData());
-  gchar* text = g_variant_print(value, FALSE);
-  QString result = QString::fromUtf8(text);
-  g_free(text);
-  g_variant_unref(value);
-  g_object_unref(settings);
-  g_settings_schema_unref(schema);
-  if (result.size() >= 2 && result.front() == u'\'' && result.back() == u'\'') {
-    result = result.mid(1, result.size() - 2);
-  }
-  return result;
+  const std::unique_ptr<gchar, decltype(&g_free)> value(g_settings_get_string(settings, member), g_free);
+  return QString::fromUtf8(value.get());
 }
 
-bool setGSetting(const QString& target, const QString& value) {  // NOLINT
-  GSettingsSchema* schema = nullptr;
-  const auto key = schemaKey(target, &schema);
-  if (!key) {
-    return false;
+bool setGSetting(const QString& target, const std::optional<QString>& value) {
+  const auto key = schemaKey(target);
+  if (!key || !g_settings_is_writable(key->settings.get(), key->member.constData())) return false;
+  if (value) {
+    if (!g_settings_set_string(key->settings.get(), key->member.constData(), value->toUtf8().constData())) return false;
+  } else {
+    g_settings_reset(key->settings.get(), key->member.constData());
   }
-  GSettings* settings = g_settings_new_full(schema, nullptr, nullptr);
-  const bool written = g_settings_set_string(settings, key->toUtf8().constData(), value.toUtf8().constData()) != 0;
   g_settings_sync();
-  g_object_unref(settings);
-  g_settings_schema_unref(schema);
-  return written;
+  bool present = false;
+  const auto actual = getGSetting(target, &present);
+  return actual && (value ? present && actual == value : !present);
 }
 
 struct CanonicalInput {
@@ -487,8 +476,8 @@ bool restoreUndo(const QList<Undo>& undo) {
       restored = setIniValue(item.target, item.key, item.value) && restored;
     } else if (item.kind == Undo::Kind::Kde) {
       restored = setKdeValue(item.target, item.key, item.value) && restored;
-    } else if (item.value) {
-      restored = setGSetting(item.target, *item.value) && restored;  // NOLINT(bugprone-unchecked-optional-access)
+    } else {
+      restored = setGSetting(item.target, item.value) && restored;
     }
   }
   return restored;
@@ -499,7 +488,8 @@ bool applyGSettings(const Tier1Projection& projection, QJsonObject& entries, QLi
   for (const auto& [target_value, projected] : projection.gsettings) {
     const QString target = QString::fromStdString(target_value);
     const QString desired = QString::fromStdString(projected);
-    const auto current = getGSetting(target);
+    bool present = false;
+    const auto current = getGSetting(target, &present);
     if (!current) {
       outputs.append({
           .name = target,
@@ -524,10 +514,14 @@ bool applyGSettings(const Tier1Projection& projection, QJsonObject& entries, QLi
       return false;
     }
     if (*current != desired) {
-      undo.append({.kind = Undo::Kind::GSettings, .target = target, .key = {}, .value = current});
+      undo.append(
+          {.kind = Undo::Kind::GSettings, .target = target, .key = {}, .value = present ? current : std::nullopt});
     }
     const QJsonObject old = entries.value(target).toObject();
-    entries[target] = stateEntry(baseline(old, current), desired, QStringLiteral("gsettings"), target);
+    auto entry = stateEntry(baseline(old, current), desired, QStringLiteral("gsettings"), target);
+    entry["original_user_set"] =
+        old.isEmpty() || manuallyChanged(old, current) ? present : old["original_user_set"].toBool(true);
+    entries[target] = entry;
     outputs.append({
         .name = target,
         .status = *current == desired ? QStringLiteral("unchanged") : QStringLiteral("applied"),
@@ -675,12 +669,15 @@ std::optional<int> prepareReplacementBackup(const Tier1Projection& projection, c
   backup.setAutoRemove(false);
   replacementPolicy().backup_location = backup.path();
   QJsonObject manifest;
-  QJsonObject settings;
+  QJsonObject settings, presence;
   for (const auto& [target, value] : projection.gsettings) {
-    const auto current = getGSetting(QString::fromStdString(target));
+    bool present = false;
+    const auto current = getGSetting(QString::fromStdString(target), &present);
+    presence[QString::fromStdString(target)] = present;
     settings[QString::fromStdString(target)] = current ? QJsonValue(*current) : QJsonValue(QJsonValue::Null);
   }
-  if (!writeJsonObject(backup.path() + "/gsettings.json", settings)) {
+  if (!writeJsonObject(backup.path() + "/gsettings.json", settings) ||
+      !writeJsonObject(backup.path() + "/gsettings-presence.json", presence)) {
     return respond("apply",
                    {
                        {
@@ -909,7 +906,7 @@ int apply(const QString& appearance, const QString& operation) {
   return respond(QStringLiteral("apply"), outputs);
 }
 
-std::optional<QString> entryCurrent(const QJsonObject& entry) {
+std::optional<QString> entryCurrent(const QJsonObject& entry, bool* present = nullptr) {
   const QString kind = entry.value(QStringLiteral("kind")).toString();
   const QString target = entry.value(QStringLiteral("target")).toString();
   const QString key = entry.value(QStringLiteral("key")).toString();
@@ -922,7 +919,7 @@ std::optional<QString> entryCurrent(const QJsonObject& entry) {
   if (kind == QStringLiteral("kde")) {
     return kdeValue(target, key);
   }
-  return getGSetting(target);
+  return getGSetting(target, present);
 }
 
 bool setEntryValue(const QJsonObject& entry, const std::optional<QString>& value) {
@@ -938,7 +935,7 @@ bool setEntryValue(const QJsonObject& entry, const std::optional<QString>& value
   if (kind == QStringLiteral("kde")) {
     return setKdeValue(target, key, value);
   }
-  return value && setGSetting(target, *value);
+  return setGSetting(target, entry["original_user_set"].toBool(true) ? value : std::nullopt);
 }
 
 Undo::Kind undoKind(const QString& kind) {
@@ -1130,7 +1127,8 @@ void revertEntry(const QString& name, const QJsonObject& entry, QJsonObject& rem
   const QString target = entry.value(QStringLiteral("target")).toString();
   const QString key = entry.value(QStringLiteral("key")).toString();
   const QString last = entry.value(QStringLiteral("last")).toString();
-  const auto current = entryCurrent(entry);
+  bool present = true;
+  const auto current = entryCurrent(entry, &present);
   const QString mode = kind == QStringLiteral("gtk") || kind == QStringLiteral("kde") ? QStringLiteral("relaunch")
                                                                                       : QStringLiteral("live");
   if (current != std::optional<QString>(last)) {
@@ -1169,7 +1167,7 @@ void revertEntry(const QString& name, const QJsonObject& entry, QJsonObject& rem
       .kind = undoKind(kind),
       .target = target,
       .key = key,
-      .value = current,
+      .value = present ? current : std::nullopt,
   });
   outputs.append({.name = name, .status = QStringLiteral("restored"), .mode = mode, .diagnostic = {}});
 }

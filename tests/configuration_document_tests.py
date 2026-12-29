@@ -84,3 +84,27 @@ with tempfile.TemporaryDirectory() as temporary:
     assert theme.read_bytes() == old_theme
     assert (labwc / 'rc.xml').read_bytes() == old_xml
     assert (root / 'config/gtk-3.0/settings.ini').read_bytes() == before
+
+    # GSettings presence is separate from the effective string, including explicit defaults.
+    run('revert')
+    schema = 'org.gnome.desktop.interface'
+    def setting(*args):
+        return subprocess.check_output(['gsettings', args[0], schema, *args[1:]], env=env, text=True).strip()
+
+    quoted = "O'Brien \\ \"Snow\" ☃"
+    setting('set', 'icon-theme', json.dumps(quoted, ensure_ascii=False))
+    default = setting('get', 'cursor-theme')
+    setting('set', 'cursor-theme', default)
+    run()
+    run()
+    owned = json.loads(state.read_text())
+    entries = owned['entries']
+    assert entries[schema + '/icon-theme']['original'] == quoted
+    assert entries[schema + '/cursor-theme']['original_user_set']
+    assert not entries[schema + '/font-name']['original_user_set']
+    del entries[schema + '/icon-theme']['original_user_set']
+    state.write_text(json.dumps(owned))
+    run('revert')
+    assert json.loads(setting('get', 'icon-theme')) == quoted
+    keyfile = (root / 'config/glib-2.0/settings/keyfile').read_text()
+    assert 'cursor-theme=' in keyfile and 'font-name=' not in keyfile

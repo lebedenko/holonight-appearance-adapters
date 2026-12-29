@@ -78,8 +78,3 @@ struct LoadedAppearance {
 [[nodiscard]] int query(const QString& appearance, const QStringList& arguments);
 
 }  // namespace Adapter
-
-namespace Adapter {
-[[nodiscard]] ReadResult getGSetting(const QString& target, bool* userSet = nullptr);
-
-}  // namespace Adapter

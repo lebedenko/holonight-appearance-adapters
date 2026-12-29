@@ -66,6 +66,9 @@ add_executable(holonight-appearance-adapter
   src/adapter_protocol.cpp
   src/adapter_state.cpp
   src/adapter_main.cpp
+  src/gsettings_backend.cpp
+  src/gtk_settings.cpp
+  src/kde_settings.cpp
   src/adapter_transaction.cpp)
 target_link_libraries(holonight-appearance-adapter PRIVATE holonight_appearance_consumer
   holonight_appearance_qt_bridge HolonightQt::Appearance HoloNight::Config HoloNightSystem::Compositor

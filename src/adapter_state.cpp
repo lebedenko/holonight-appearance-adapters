@@ -1,4 +1,5 @@
 #include "adapter.h"
+#include "desktop_settings.h"
 #include "labwc_adapter.h"
 
 #include <QDir>

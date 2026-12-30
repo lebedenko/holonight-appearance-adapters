@@ -1,7 +1,7 @@
 [
   {
     "name": "holonight-system-services",
-    "revision": "e0c1d6e7dc6137752e1b219eb4df6d30b8ab41d3",
+    "revision": "2ecd45a765753b454a7d742ab7c95bc249173c5a",
     "options": [
       "-DBUILD_AUDIO=OFF",
       "-DBUILD_STORAGE=OFF",
@@ -13,7 +13,11 @@
     "revision": "765a56d1213c0aef1e166d8f75c9d2b20ddc5677"
   },
   {
+    "name": "holonight-search",
+    "revision": "b394280dd796565aa3949fe59fb67ac6cbad2408"
+  },
+  {
     "name": "holonight-qt",
-    "revision": "17d7622d8901045eb7f6c0d8377b49b27e9ebcc0"
+    "revision": "bebbe5134ca31210919667c7ba3782372f2a9b1f"
   }
 ]

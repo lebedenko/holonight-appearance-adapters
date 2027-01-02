@@ -73,6 +73,15 @@ case "$2" in
 esac
 """)
         systemctl.chmod(0o700)
+        (session / 'pointer-v1').touch()
+        (session / 'finalized').touch()
+        pointer = profile.with_name('pointer.toml')
+        pointer.write_text('version=1\ndevices=[{name="Example Pad",vendor=1,product=2,touchpad=true,shared=false,tap=false}]\n')
+        subprocess.run([helper, 'pointer-apply', variant], env=env, check=True, timeout=20)
+        assert 'Example Pad' in effective.read_text()
+        pointer.write_text('version=1\ndevices=[]\n')
+        subprocess.run([helper, 'pointer-apply', variant], env=env, check=True, timeout=20)
+        assert 'Example Pad' not in effective.read_text()
         events = root / 'events'
         expected = []
 

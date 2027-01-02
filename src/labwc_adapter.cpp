@@ -12,13 +12,16 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QUuid>
 
 #include <csignal>
 #include <holonight/config/appearance.h>
+#include <holonight/config/pointer.h>
 #include <holonight/config/shortcuts.h>
 #include <holonight/config/store.h>
 #include <holonight_system/compositor/KeyboardShortcuts.h>
+#include <holonight_system/compositor/PointerDevices.h>
 #include <limits>
 #include <ranges>
 #include <unistd.h>
@@ -318,6 +321,73 @@ bool projectShortcuts(QDomDocument& doc, QList<Output>& outputs) {
   return true;
 }
 
+bool projectPointer(QDomDocument& doc, QList<Output>& outputs) {
+  using Devices = HoloNight::System::PointerDevices;
+  auto fail = [&](const QString& diagnostic) {
+    outputs.append({.name = "labwc/pointer", .status = "error", .mode = "live", .diagnostic = diagnostic});
+    return false;
+  };
+  const auto profile = HoloNight::Config::readPointer();
+  if (!profile) return fail("Invalid or unreadable pointer.toml");
+  if (profile.value->empty()) return true;
+  auto root = doc.documentElement();
+  QMap<QString, QDomElement> native;
+  bool legacy = false;
+  for (auto group = root.firstChildElement(); !group.isNull(); group = group.nextSiblingElement()) {
+    const auto section = group.tagName().toLower();
+    if (section == "mouse" && group.hasAttribute("scrollFactor")) legacy = true;
+    for (auto item = group.firstChildElement(); !item.isNull(); item = item.nextSiblingElement()) {
+      if (section == "mouse" && item.tagName().toLower() == "scrollfactor") legacy = true;
+      if (section != "libinput" || item.tagName().toLower() != "device") continue;
+      auto category = item.attribute("category", "default");
+      if (!item.firstChildElement("category").isNull()) category = item.firstChildElement("category").text();
+      native[category.toCaseFolded()] = item;
+    }
+  }
+  const auto hardware = Devices::group("labwc", Devices::hardware());
+  auto group = doc.createElement("libinput");
+  QSet<QString> written;
+  for (const auto& record : Devices::overrides(*profile.value)) {
+    const auto& d = record.device;
+    const auto name = d.name.toCaseFolded();
+    if (QStringList{"default", "touch", "touchpad", "non-touch"}.contains(name) || d.name.trimmed() != d.name)
+      return fail("Device name cannot be distinguished from a labwc category");
+    const auto match = std::ranges::find(hardware, name, &Devices::Device::target);
+    if (match != hardware.end() &&
+        (match->ambiguous || (match->count > 1 && !record.shared) || match->vendor != d.vendor ||
+         match->product != d.product || match->touchpad != d.touchpad))
+      continue;
+    if (written.contains(name)) return fail("Multiple profiles match a single labwc device name");
+    written.insert(name);
+    if (legacy && record.properties.contains("scrollFactor"))
+      return fail(
+          "Native mouse scrollFactor overrides all devices. Remove the global setting before managing scroll speed.");
+    // labwc selects the last named, typed or default profile, without merging.
+    auto source = native.value(name, native.value(d.touchpad ? "touchpad" : "non-touch", native.value("default")));
+    auto device = source.isNull() ? doc.createElement("device") : source.cloneNode(true).toElement();
+    device.setAttribute("category", d.name);
+    for (auto child = device.firstChildElement(); !child.isNull();) {
+      auto next = child.nextSiblingElement();
+      if (child.tagName() == "category" || record.properties.keys().contains(child.tagName(), Qt::CaseInsensitive))
+        device.removeChild(child);
+      child = next;
+    }
+    for (int i = device.attributes().count() - 1; i >= 0; --i) {
+      auto attr = device.attributes().item(i).nodeName();
+      if (record.properties.keys().contains(attr, Qt::CaseInsensitive)) device.removeAttribute(attr);
+    }
+    for (auto [key, value] : record.properties.asKeyValueRange()) {
+      auto field = doc.createElement(key);
+      field.appendChild(
+          doc.createTextNode(value.typeId() == QMetaType::Bool ? (value.toBool() ? "yes" : "no") : value.toString()));
+      device.appendChild(field);
+    }
+    group.appendChild(device);
+  }
+  if (group.hasChildNodes()) root.appendChild(group);
+  return true;
+}
+
 bool invalidSessionPath(const AdapterOptions& options) {
   const QFileInfo target(effectiveLabwcPath());
   const QFileInfo parent(target.absolutePath());
@@ -349,7 +419,7 @@ std::optional<ManagedLabwc> renderLabwc(const AdapterOptions& options, const Hol
         {.name = "labwc/config", .status = "error", .mode = "live", .diagnostic = "invalid or unreadable " + source});
     return std::nullopt;
   }
-  if (!projectShortcuts(doc, outputs)) {
+  if (!projectShortcuts(doc, outputs) || !projectPointer(doc, outputs)) {
     return std::nullopt;
   }
   // Only the first matching field was ever written by the standalone adapter.

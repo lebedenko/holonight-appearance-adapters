@@ -544,6 +544,21 @@ esac
     rc.write_text('<broken>')
     run('labwc-render', check=False, environment=managed)
     assert effective.read_bytes() == valid
+    pointer = root / 'config/holonight/pointer.toml'
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    pointer.write_text('version=1\ndevices=[{name="Test Pad", vendor=1, product=2, touchpad=true, shared=false, scrollFactor=1.5}]\n')
+    for category in ('default', 'touchpad', 'Test Pad'):
+        native = (f'<labwc_config><libinput><device category="{category}"><tap>no</tap>'
+                  '<scrollFactor>2</scrollFactor></device></libinput></labwc_config>')
+        rc.write_text(native)
+        run('labwc-render', environment=managed)
+        device = ET.parse(effective).findall('libinput/device')[-1]
+        assert device.get('category') == 'Test Pad' and device.findtext('tap') == 'no'
+        assert [item.text for item in device.findall('scrollFactor')] == ['1.5']
+        assert rc.read_text() == native
+    rc.write_text('<labwc_config><mouse><scrollFactor>2</scrollFactor></mouse></labwc_config>')
+    assert run('labwc-render', check=False, environment=managed)['labwc/pointer']['status'] == 'error'
+    pointer.unlink()
     # Managed shortcuts always start from the native file. Preserve non-binding
     # settings in every keyboard group, including labwc's case-insensitive tags.
     personal = ('<labwc_config><theme><name>Other</name></theme>'

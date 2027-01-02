@@ -43,7 +43,8 @@ int respond(const AdapterOptions& options, QString operation, const QList<Output
       {QStringLiteral("outputs"), encoded},
       {
           QStringLiteral("capabilities"),
-          QJsonArray{"replace-policy", "labwc-titlebar", "labwc-managed-appearance", "labwc-shortcuts"},
+          QJsonArray{"replace-policy", "labwc-titlebar", "labwc-managed-appearance", "labwc-shortcuts",
+                     "labwc-pointer"},
       },
       {QStringLiteral("backup_location"), options.backup_location},
   };
